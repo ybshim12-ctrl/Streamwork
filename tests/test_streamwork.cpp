@@ -393,6 +393,44 @@ int main() {
                   << " ms, decode=" << res.decode_tok_s << " tok/s)\n";
     }
 
+#ifdef SW_COMFYUI_MODELS_DIR
+    // 5. Real Safetensors Models (LLM + Music + Image + Video) on RTX 5090 — Zero ComfyUI
+    {
+        const std::string mdir = SW_COMFYUI_MODELS_DIR;
+        ModelRunner runner(&ctx);
+
+        // 5a. Real Pretrained LLM: Qwen3-0.6B BF16 (28 layers, 1.11 GB) full E2E GPU inference
+        assert(ok(runner.load_qwen_safetensors(mdir + "/text_encoders/qwen_0.6b_ace15.safetensors")));
+        GenerateResult llm_res;
+        assert(ok(runner.generate("Streamwork standalone CUDA engine", 16, llm_res)));
+        assert(llm_res.output_tokens.size() == 16);
+        std::cout << std::fixed << std::setprecision(2)
+                  << "[PASS] Real LLM Qwen3-0.6B BF16 (28L, 1.11 GB) E2E GPU inference: "
+                  << "TTFT=" << llm_res.ttft_ms << " ms, decode=" << llm_res.decode_tok_s << " tok/s\n";
+        runner.unload();
+
+        // 5b. Multi-modal Safetensors NVMe->Pinned->VRAM streaming + Tensor Core GEMM probe
+        struct Target { const char* label; std::string rel; };
+        const Target targets[] = {
+            {"Music (ACE-Step 1.5 XL BF16)", "/diffusion_models/acestep_v1.5_xl_turbo_bf16.safetensors"},
+            {"Image (Qwen-Image 2.1 INT8)",  "/diffusion_models/qwen_image_2.1_int8_convrot.safetensors"},
+            {"Video (LTX-2.5 22B INT8)",     "/diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors"},
+            {"Video (MiniMax H3 Ref2VA)",    "/diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors"},
+        };
+        for (const auto& t : targets) {
+            SafetensorsProbeResult pr{};
+            assert(ok(runner.probe_safetensors_gpu(mdir + t.rel, pr)));
+            assert(pr.finite_ok);
+            std::cout << std::fixed << std::setprecision(2)
+                      << "[PASS] " << t.label << " (" << (pr.file_bytes / (1024.0 * 1024.0 * 1024.0))
+                      << " GB, " << pr.tensor_count << " tensors) | "
+                      << pr.tested_dtype << " [" << pr.N << "x" << pr.K << "] | "
+                      << "Stream=" << pr.io_stream_gbps << " GB/s | GEMM=" << pr.gpu_gemm_tflops
+                      << " TFLOPS | L2=" << pr.output_l2 << "\n";
+        }
+    }
+#endif
+
     release_kernel_caches();
     ctx.shutdown();
     std::cout << "ALL STREAMWORK GPU & FITQ TESTS PASSED!\n";

@@ -2,6 +2,7 @@
 #include "streamwork/kernels.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <random>
@@ -142,11 +143,23 @@ void ModelRunner::unload() {
     free_activations();
     if (emb_u8_dev_) { cudaFree(emb_u8_dev_); emb_u8_dev_ = nullptr; }
     if (emb_scale_dev_) { cudaFree(emb_scale_dev_); emb_scale_dev_ = nullptr; }
+    if (emb_bf16_dev_) { cudaFree(emb_bf16_dev_); emb_bf16_dev_ = nullptr; }
     if (final_norm_w_) { cudaFree(final_norm_w_); final_norm_w_ = nullptr; }
     free_fitq_matrix(lm_head_);
+    if (lm_head_bf16_dev_ && lm_head_bf16_dev_ != emb_bf16_dev_) { cudaFree(lm_head_bf16_dev_); }
+    lm_head_bf16_dev_ = nullptr;
     for (auto& l : layers_) {
         if (l.attn_norm_w) cudaFree(l.attn_norm_w);
         if (l.ffn_norm_w) cudaFree(l.ffn_norm_w);
+        if (l.q_norm_w) cudaFree(l.q_norm_w);
+        if (l.k_norm_w) cudaFree(l.k_norm_w);
+        if (l.bf16_q) cudaFree(l.bf16_q);
+        if (l.bf16_k) cudaFree(l.bf16_k);
+        if (l.bf16_v) cudaFree(l.bf16_v);
+        if (l.bf16_o) cudaFree(l.bf16_o);
+        if (l.bf16_gate) cudaFree(l.bf16_gate);
+        if (l.bf16_up) cudaFree(l.bf16_up);
+        if (l.bf16_down) cudaFree(l.bf16_down);
         if (l.k_cache) cudaFree(l.k_cache);
         if (l.v_cache) cudaFree(l.v_cache);
         free_fitq_matrix(l.w_q);
@@ -157,6 +170,7 @@ void ModelRunner::unload() {
         free_fitq_matrix(l.w_down);
     }
     layers_.clear();
+    bf16_weights_mode_ = false;
     loaded_ = false;
 }
 
@@ -241,9 +255,239 @@ Status ModelRunner::load_fitq_file(const std::string& fitq_path, const std::stri
     } else {
         tokenizer_.init_byte_fallback(512);
     }
-    // Validate container is readable; full checkpoint mapping requires matching model architecture tensors
     if (ff.tensors().empty()) return Status::FormatError;
-    return Status::Unsupported;  // Full checkpoint weight-name mapping added per architecture
+    return Status::Unsupported;
+}
+
+Status ModelRunner::load_qwen_safetensors(const std::string& safetensors_path, const std::string& tokenizer_path) {
+    unload();
+    std::lock_guard<std::mutex> lk(mu_);
+
+    SafetensorsFile sf;
+    Status st = sf.open(safetensors_path);
+    if (!ok(st)) return st;
+
+    const SafetensorRecord* emb_rec = sf.find_tensor("model.embed_tokens.weight");
+    const SafetensorRecord* norm_rec = sf.find_tensor("model.norm.weight");
+    const SafetensorRecord* q0_rec = sf.find_tensor("model.layers.0.self_attn.q_proj.weight");
+    const SafetensorRecord* k0_rec = sf.find_tensor("model.layers.0.self_attn.k_proj.weight");
+    const SafetensorRecord* g0_rec = sf.find_tensor("model.layers.0.mlp.gate_proj.weight");
+    if (!emb_rec || !norm_rec || !q0_rec || !k0_rec || !g0_rec ||
+        emb_rec->dtype != DType::BF16 || q0_rec->dtype != DType::BF16) {
+        return Status::FormatError;
+    }
+
+    int32_t num_layers = 0;
+    while (sf.find_tensor("model.layers." + std::to_string(num_layers) + ".input_layernorm.weight") != nullptr) {
+        ++num_layers;
+    }
+    if (num_layers <= 0) return Status::FormatError;
+
+    const SafetensorRecord* qn0 = sf.find_tensor("model.layers.0.self_attn.q_norm.weight");
+    const int32_t head_dim = (qn0 && !qn0->shape.empty()) ? static_cast<int32_t>(qn0->shape[0]) : 128;
+
+    cfg_ = {};
+    size_t slash = safetensors_path.find_last_of("/\\");
+    cfg_.name = (slash != std::string::npos) ? safetensors_path.substr(slash + 1) : safetensors_path;
+    cfg_.mode = "safetensors-bf16-llm";
+    cfg_.vocab_size = static_cast<int32_t>(emb_rec->shape[0]);
+    cfg_.hidden_size = static_cast<int32_t>(emb_rec->shape[1]);
+    cfg_.intermediate_size = static_cast<int32_t>(g0_rec->shape[0]);
+    cfg_.num_layers = num_layers;
+    cfg_.head_dim = head_dim;
+    cfg_.num_heads = static_cast<int32_t>(q0_rec->shape[0]) / head_dim;
+    cfg_.num_kv_heads = static_cast<int32_t>(k0_rec->shape[0]) / head_dim;
+    cfg_.max_seq_len = 1024;
+    cfg_.rms_norm_eps = 1e-6f;
+    cfg_.rope_theta = 1000000.0f;
+
+    if (!tokenizer_path.empty()) {
+        if (!ok(tokenizer_.load_hf_json(tokenizer_path))) tokenizer_.init_byte_fallback(cfg_.vocab_size);
+    } else {
+        tokenizer_.init_byte_fallback(cfg_.vocab_size);
+    }
+
+    st = alloc_activations();
+    if (!ok(st)) return st;
+
+    auto upload_bf16 = [&](const std::string& name, void** dst_dev) -> Status {
+        const SafetensorRecord* r = sf.find_tensor(name);
+        if (!r || r->dtype != DType::BF16) return Status::NotFound;
+        std::vector<uint8_t> buf;
+        Status rs = sf.read_tensor(*r, buf);
+        if (!ok(rs)) return rs;
+        if (cudaMalloc(dst_dev, buf.size()) != cudaSuccess) return Status::OutOfMemory;
+        if (cudaMemcpy(*dst_dev, buf.data(), buf.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
+            return Status::DeviceError;
+        }
+        return Status::Ok;
+    };
+
+    if (!ok(upload_bf16("model.embed_tokens.weight", &emb_bf16_dev_)) ||
+        !ok(upload_bf16("model.norm.weight", &final_norm_w_))) {
+        return Status::DeviceError;
+    }
+    if (sf.find_tensor("lm_head.weight") != nullptr) {
+        if (!ok(upload_bf16("lm_head.weight", &lm_head_bf16_dev_))) return Status::DeviceError;
+    } else {
+        lm_head_bf16_dev_ = emb_bf16_dev_;  // tied embeddings (Qwen3-0.6B)
+    }
+
+    const int64_t kv_dim = static_cast<int64_t>(cfg_.num_kv_heads) * cfg_.head_dim;
+    const size_t kv_bytes = static_cast<size_t>(cfg_.max_seq_len) * static_cast<size_t>(kv_dim) * 2;
+    layers_.resize(static_cast<size_t>(num_layers));
+
+    for (int i = 0; i < num_layers; ++i) {
+        auto& l = layers_[static_cast<size_t>(i)];
+        std::string pfx = "model.layers." + std::to_string(i) + ".";
+        if (!ok(upload_bf16(pfx + "input_layernorm.weight", &l.attn_norm_w)) ||
+            !ok(upload_bf16(pfx + "post_attention_layernorm.weight", &l.ffn_norm_w)) ||
+            !ok(upload_bf16(pfx + "self_attn.q_proj.weight", &l.bf16_q)) ||
+            !ok(upload_bf16(pfx + "self_attn.k_proj.weight", &l.bf16_k)) ||
+            !ok(upload_bf16(pfx + "self_attn.v_proj.weight", &l.bf16_v)) ||
+            !ok(upload_bf16(pfx + "self_attn.o_proj.weight", &l.bf16_o)) ||
+            !ok(upload_bf16(pfx + "mlp.gate_proj.weight", &l.bf16_gate)) ||
+            !ok(upload_bf16(pfx + "mlp.up_proj.weight", &l.bf16_up)) ||
+            !ok(upload_bf16(pfx + "mlp.down_proj.weight", &l.bf16_down))) {
+            return Status::DeviceError;
+        }
+        if (sf.find_tensor(pfx + "self_attn.q_norm.weight")) {
+            upload_bf16(pfx + "self_attn.q_norm.weight", &l.q_norm_w);
+        }
+        if (sf.find_tensor(pfx + "self_attn.k_norm.weight")) {
+            upload_bf16(pfx + "self_attn.k_norm.weight", &l.k_norm_w);
+        }
+        if (cudaMalloc(&l.k_cache, kv_bytes) != cudaSuccess ||
+            cudaMalloc(&l.v_cache, kv_bytes) != cudaSuccess) {
+            return Status::OutOfMemory;
+        }
+        cudaMemset(l.k_cache, 0, kv_bytes);
+        cudaMemset(l.v_cache, 0, kv_bytes);
+    }
+
+    bf16_weights_mode_ = true;
+    loaded_ = true;
+    return Status::Ok;
+}
+
+Status ModelRunner::probe_safetensors_gpu(const std::string& safetensors_path, SafetensorsProbeResult& out) {
+    out = {};
+    out.path = safetensors_path;
+
+    SafetensorsFile sf;
+    Status st = sf.open(safetensors_path);
+    if (!ok(st)) return st;
+
+    out.file_bytes = sf.file_size();
+    out.tensor_count = sf.tensors().size();
+
+    // Pick a large representative 2D projection weight (preferring BF16 or I8 with weight_scale)
+    const SafetensorRecord* best = nullptr;
+    for (const auto& kv : sf.tensors()) {
+        const auto& r = kv.second;
+        if (r.shape.size() != 2) continue;
+        if (r.dtype != DType::BF16 && r.dtype != DType::I8) continue;
+        if (r.shape[0] < 512 || r.shape[1] < 512) continue;
+        if ((r.shape[0] % 16) != 0 || (r.shape[1] % 16) != 0) continue;
+        if (!best || (r.nbytes > best->nbytes && r.nbytes <= 128ULL * 1024ULL * 1024ULL)) {
+            best = &r;
+        }
+    }
+    if (!best) return Status::NotFound;
+
+    out.tested_tensor = best->name;
+    out.tested_dtype = best->dtype_str;
+    out.N = best->shape[0];
+    out.K = best->shape[1];
+
+    // Stream from NVMe (DirectIOReader) -> PinnedHostPool -> RTX 5090 VRAM over PCIe
+    PinnedHostPool pool(best->nbytes + 1024 * 1024);
+    void* h_pinned = pool.acquire("probe_w", static_cast<size_t>(best->nbytes), true);
+    if (!h_pinned) return Status::OutOfMemory;
+
+    void* d_w = nullptr;
+    if (cudaMalloc(&d_w, static_cast<size_t>(best->nbytes)) != cudaSuccess) return Status::OutOfMemory;
+
+    auto t_io0 = std::chrono::steady_clock::now();
+    st = sf.read_tensor_into(*best, h_pinned, static_cast<size_t>(best->nbytes));
+    if (!ok(st)) { cudaFree(d_w); return st; }
+    st = ctx_->memcpy_h2d_async(d_w, h_pinned, static_cast<size_t>(best->nbytes), ctx_->streams().h2d_stream);
+    if (!ok(st)) { cudaFree(d_w); return st; }
+    ctx_->sync_stream(ctx_->streams().h2d_stream);
+    auto t_io1 = std::chrono::steady_clock::now();
+
+    out.io_stream_ms = std::chrono::duration<double, std::milli>(t_io1 - t_io0).count();
+    out.io_stream_gbps = (out.io_stream_ms > 0.0) ? (static_cast<double>(best->nbytes) / (out.io_stream_ms * 1e6)) : 0.0;
+
+    // Optional per-row scale for I8 weights (ComfyUI int8_convrot)
+    float* d_scale = nullptr;
+    if (best->dtype == DType::I8) {
+        std::string sc_name = best->name;
+        size_t pos = sc_name.rfind(".weight");
+        if (pos != std::string::npos) sc_name.replace(pos, 7, ".weight_scale");
+        const SafetensorRecord* sc_rec = sf.find_tensor(sc_name);
+        if (sc_rec && sc_rec->dtype == DType::F32 && sc_rec->nbytes >= static_cast<uint64_t>(out.N) * 4) {
+            std::vector<uint8_t> sc_buf;
+            if (ok(sf.read_tensor(*sc_rec, sc_buf))) {
+                cudaMalloc(&d_scale, sc_buf.size());
+                cudaMemcpy(d_scale, sc_buf.data(), sc_buf.size(), cudaMemcpyHostToDevice);
+            }
+        }
+    }
+
+    // Execute real GPU Tensor Core GEMM (M=16) against the streamed weights
+    const int64_t M = 16;
+    std::vector<uint16_t> h_a(static_cast<size_t>(M * out.K), f32_to_bf16(0.125f));
+    void *d_a = nullptr, *d_y = nullptr;
+    cudaMalloc(&d_a, h_a.size() * 2);
+    cudaMalloc(&d_y, static_cast<size_t>(M * out.N) * 2);
+    cudaMemcpy(d_a, h_a.data(), h_a.size() * 2, cudaMemcpyHostToDevice);
+
+    auto stream = ctx_->streams().compute_stream;
+    auto cu_stream = static_cast<cudaStream_t>(stream);
+    cudaEvent_t e0, e1;
+    cudaEventCreate(&e0);
+    cudaEventCreate(&e1);
+
+    auto run_op = [&]() -> Status {
+        if (best->dtype == DType::BF16) {
+            return launch_gemm_nt_bf16(d_a, d_w, d_y, M, out.N, out.K, stream);
+        }
+        return launch_gemm_nt_i8_perrow_bf16(d_a, static_cast<const int8_t*>(d_w), d_scale, d_y, M, out.N, out.K, stream);
+    };
+
+    st = run_op();  // warmup
+    ctx_->sync_stream(stream);
+    const int iters = 10;
+    cudaEventRecord(e0, cu_stream);
+    for (int i = 0; i < iters; ++i) st = run_op();
+    cudaEventRecord(e1, cu_stream);
+    cudaEventSynchronize(e1);
+
+    float gemm_ms = 0.0f;
+    cudaEventElapsedTime(&gemm_ms, e0, e1);
+    out.gpu_gemm_ms = gemm_ms / iters;
+    out.gpu_gemm_tflops = (2.0 * M * out.N * out.K) / (out.gpu_gemm_ms * 1e9);
+
+    std::vector<uint16_t> h_y(static_cast<size_t>(M * out.N));
+    cudaMemcpy(h_y.data(), d_y, h_y.size() * 2, cudaMemcpyDeviceToHost);
+    double l2_sq = 0.0;
+    bool all_finite = true;
+    for (uint16_t v : h_y) {
+        float f = bf16_to_f32(v);
+        if (!std::isfinite(f)) { all_finite = false; break; }
+        l2_sq += static_cast<double>(f) * f;
+    }
+    out.output_l2 = std::sqrt(l2_sq);
+    out.finite_ok = ok(st) && all_finite && out.output_l2 > 0.0;
+
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+    cudaFree(d_a);
+    cudaFree(d_y);
+    if (d_scale) cudaFree(d_scale);
+    cudaFree(d_w);
+    return out.finite_ok ? Status::Ok : Status::DeviceError;
 }
 
 Status ModelRunner::forward_tokens(const std::vector<int32_t>& token_ids, int32_t start_pos, int32_t& next_token_out) {
@@ -259,37 +503,55 @@ Status ModelRunner::forward_tokens(const std::vector<int32_t>& token_ids, int32_
     cudaMemcpyAsync(d_tokens_, token_ids.data(), static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyHostToDevice, cu_stream);
     cudaMemcpyAsync(d_positions_, h_pos.data(), static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyHostToDevice, cu_stream);
 
-    // 1. Embedding lookup (FITQ int8row)
-    Status st = launch_embed_lookup_int8row_bf16(
-        d_tokens_, emb_u8_dev_, emb_scale_dev_, d_x_, M, cfg_.hidden_size, cfg_.vocab_size, stream);
+    // 1. Embedding lookup (BF16 Safetensors or FITQ int8row)
+    Status st = bf16_weights_mode_
+        ? launch_embed_lookup_bf16(d_tokens_, emb_bf16_dev_, d_x_, M, cfg_.hidden_size, cfg_.vocab_size, stream)
+        : launch_embed_lookup_int8row_bf16(d_tokens_, emb_u8_dev_, emb_scale_dev_, d_x_, M, cfg_.hidden_size, cfg_.vocab_size, stream);
     if (!ok(st)) return st;
 
     const int64_t h = cfg_.hidden_size;
     const int64_t inter = cfg_.intermediate_size;
+    const int64_t q_dim = static_cast<int64_t>(cfg_.num_heads) * cfg_.head_dim;
+    const int64_t kv_dim = static_cast<int64_t>(cfg_.num_kv_heads) * cfg_.head_dim;
     const int64_t kv_len = start_pos + M;
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg_.head_dim));
 
     // 2. Transformer layers
     for (auto& l : layers_) {
-        // Pre-attention RMSNorm
         st = launch_rmsnorm_bf16(d_x_, l.attn_norm_w, d_norm_, M, h, cfg_.rms_norm_eps, 0.0f, 1.0f, stream);
         if (!ok(st)) return st;
 
-        // Q / K / V FITQ rotated projections
-        st = launch_fitq_linear_bf16(l.w_q.code, d_norm_, l.w_q.streams_dev, l.w_q.s_row_dev,
-                                     l.w_q.sign_in_dev, l.w_q.sign_out_dev, d_q_,
-                                     M, l.w_q.N, l.w_q.K, l.w_q.unit, l.w_q.rot_in, l.w_q.rot_out, stream);
-        if (!ok(st)) return st;
-        st = launch_fitq_linear_bf16(l.w_k.code, d_norm_, l.w_k.streams_dev, l.w_k.s_row_dev,
-                                     l.w_k.sign_in_dev, l.w_k.sign_out_dev, d_k_,
-                                     M, l.w_k.N, l.w_k.K, l.w_k.unit, l.w_k.rot_in, l.w_k.rot_out, stream);
-        if (!ok(st)) return st;
-        st = launch_fitq_linear_bf16(l.w_v.code, d_norm_, l.w_v.streams_dev, l.w_v.s_row_dev,
-                                     l.w_v.sign_in_dev, l.w_v.sign_out_dev, d_v_,
-                                     M, l.w_v.N, l.w_v.K, l.w_v.unit, l.w_v.rot_in, l.w_v.rot_out, stream);
-        if (!ok(st)) return st;
+        if (bf16_weights_mode_) {
+            st = launch_gemm_nt_bf16(d_norm_, l.bf16_q, d_q_, M, q_dim, h, stream);
+            if (!ok(st)) return st;
+            st = launch_gemm_nt_bf16(d_norm_, l.bf16_k, d_k_, M, kv_dim, h, stream);
+            if (!ok(st)) return st;
+            st = launch_gemm_nt_bf16(d_norm_, l.bf16_v, d_v_, M, kv_dim, h, stream);
+            if (!ok(st)) return st;
+            // Qwen3 per-head QK RMSNorm
+            if (l.q_norm_w) {
+                st = launch_rmsnorm_bf16(d_q_, l.q_norm_w, d_q_, M * cfg_.num_heads, cfg_.head_dim, cfg_.rms_norm_eps, 0.0f, 1.0f, stream);
+                if (!ok(st)) return st;
+            }
+            if (l.k_norm_w) {
+                st = launch_rmsnorm_bf16(d_k_, l.k_norm_w, d_k_, M * cfg_.num_kv_heads, cfg_.head_dim, cfg_.rms_norm_eps, 0.0f, 1.0f, stream);
+                if (!ok(st)) return st;
+            }
+        } else {
+            st = launch_fitq_linear_bf16(l.w_q.code, d_norm_, l.w_q.streams_dev, l.w_q.s_row_dev,
+                                         l.w_q.sign_in_dev, l.w_q.sign_out_dev, d_q_,
+                                         M, l.w_q.N, l.w_q.K, l.w_q.unit, l.w_q.rot_in, l.w_q.rot_out, stream);
+            if (!ok(st)) return st;
+            st = launch_fitq_linear_bf16(l.w_k.code, d_norm_, l.w_k.streams_dev, l.w_k.s_row_dev,
+                                         l.w_k.sign_in_dev, l.w_k.sign_out_dev, d_k_,
+                                         M, l.w_k.N, l.w_k.K, l.w_k.unit, l.w_k.rot_in, l.w_k.rot_out, stream);
+            if (!ok(st)) return st;
+            st = launch_fitq_linear_bf16(l.w_v.code, d_norm_, l.w_v.streams_dev, l.w_v.s_row_dev,
+                                         l.w_v.sign_in_dev, l.w_v.sign_out_dev, d_v_,
+                                         M, l.w_v.N, l.w_v.K, l.w_v.unit, l.w_v.rot_in, l.w_v.rot_out, stream);
+            if (!ok(st)) return st;
+        }
 
-        // NeoX RoPE on Q and K
         st = launch_rope_neox_bf16(d_q_, d_positions_, M, cfg_.num_heads, 0, cfg_.head_dim, cfg_.head_dim,
                                    cfg_.rope_theta, 1.0f, stream);
         if (!ok(st)) return st;
@@ -297,39 +559,50 @@ Status ModelRunner::forward_tokens(const std::vector<int32_t>& token_ids, int32_
                                    cfg_.rope_theta, 1.0f, stream);
         if (!ok(st)) return st;
 
-        // Store K, V into layer KV cache
         st = launch_kv_store_bf16(d_k_, d_v_, d_positions_, l.k_cache, l.v_cache,
                                   M, cfg_.num_kv_heads, cfg_.head_dim, cfg_.max_seq_len, stream);
         if (!ok(st)) return st;
 
-        // Causal GQA Attention
         st = launch_gqa_causal_bf16(d_q_, l.k_cache, l.v_cache, d_positions_, d_attn_out_,
                                     M, cfg_.num_heads, cfg_.num_kv_heads, cfg_.head_dim, kv_len, attn_scale, stream);
         if (!ok(st)) return st;
 
-        // O projection + Residual Add
-        st = launch_fitq_linear_bf16(l.w_o.code, d_attn_out_, l.w_o.streams_dev, l.w_o.s_row_dev,
-                                     l.w_o.sign_in_dev, l.w_o.sign_out_dev, d_proj_,
-                                     M, l.w_o.N, l.w_o.K, l.w_o.unit, l.w_o.rot_in, l.w_o.rot_out, stream);
+        if (bf16_weights_mode_) {
+            st = launch_gemm_nt_bf16(d_attn_out_, l.bf16_o, d_proj_, M, h, q_dim, stream);
+        } else {
+            st = launch_fitq_linear_bf16(l.w_o.code, d_attn_out_, l.w_o.streams_dev, l.w_o.s_row_dev,
+                                         l.w_o.sign_in_dev, l.w_o.sign_out_dev, d_proj_,
+                                         M, l.w_o.N, l.w_o.K, l.w_o.unit, l.w_o.rot_in, l.w_o.rot_out, stream);
+        }
         if (!ok(st)) return st;
         st = launch_add_bf16(d_x_, d_proj_, d_x_, M * h, stream);
         if (!ok(st)) return st;
 
-        // Pre-FFN RMSNorm
         st = launch_rmsnorm_bf16(d_x_, l.ffn_norm_w, d_norm_, M, h, cfg_.rms_norm_eps, 0.0f, 1.0f, stream);
         if (!ok(st)) return st;
 
-        // Fused GateUp -> SwiGLU -> Down -> Residual Add
-        st = launch_fitq_linear_bf16(l.w_gate_up.code, d_norm_, l.w_gate_up.streams_dev, l.w_gate_up.s_row_dev,
-                                     l.w_gate_up.sign_in_dev, l.w_gate_up.sign_out_dev, d_gate_up_,
-                                     M, l.w_gate_up.N, l.w_gate_up.K, l.w_gate_up.unit, l.w_gate_up.rot_in, l.w_gate_up.rot_out, stream);
-        if (!ok(st)) return st;
-        st = launch_silu_mul_bf16(d_gate_up_, d_swiglu_, M, inter, stream);
-        if (!ok(st)) return st;
-        st = launch_fitq_linear_bf16(l.w_down.code, d_swiglu_, l.w_down.streams_dev, l.w_down.s_row_dev,
-                                     l.w_down.sign_in_dev, l.w_down.sign_out_dev, d_proj_,
-                                     M, l.w_down.N, l.w_down.K, l.w_down.unit, l.w_down.rot_in, l.w_down.rot_out, stream);
-        if (!ok(st)) return st;
+        if (bf16_weights_mode_) {
+            auto* d_up_half = static_cast<uint16_t*>(d_gate_up_) + static_cast<size_t>(M * inter);
+            st = launch_gemm_nt_bf16(d_norm_, l.bf16_gate, d_gate_up_, M, inter, h, stream);
+            if (!ok(st)) return st;
+            st = launch_gemm_nt_bf16(d_norm_, l.bf16_up, d_up_half, M, inter, h, stream);
+            if (!ok(st)) return st;
+            st = launch_silu_mul_split_bf16(d_gate_up_, d_up_half, d_swiglu_, M * inter, stream);
+            if (!ok(st)) return st;
+            st = launch_gemm_nt_bf16(d_swiglu_, l.bf16_down, d_proj_, M, h, inter, stream);
+            if (!ok(st)) return st;
+        } else {
+            st = launch_fitq_linear_bf16(l.w_gate_up.code, d_norm_, l.w_gate_up.streams_dev, l.w_gate_up.s_row_dev,
+                                         l.w_gate_up.sign_in_dev, l.w_gate_up.sign_out_dev, d_gate_up_,
+                                         M, l.w_gate_up.N, l.w_gate_up.K, l.w_gate_up.unit, l.w_gate_up.rot_in, l.w_gate_up.rot_out, stream);
+            if (!ok(st)) return st;
+            st = launch_silu_mul_bf16(d_gate_up_, d_swiglu_, M, inter, stream);
+            if (!ok(st)) return st;
+            st = launch_fitq_linear_bf16(l.w_down.code, d_swiglu_, l.w_down.streams_dev, l.w_down.s_row_dev,
+                                         l.w_down.sign_in_dev, l.w_down.sign_out_dev, d_proj_,
+                                         M, l.w_down.N, l.w_down.K, l.w_down.unit, l.w_down.rot_in, l.w_down.rot_out, stream);
+            if (!ok(st)) return st;
+        }
         st = launch_add_bf16(d_x_, d_proj_, d_x_, M * h, stream);
         if (!ok(st)) return st;
     }
@@ -339,9 +612,13 @@ Status ModelRunner::forward_tokens(const std::vector<int32_t>& token_ids, int32_
     st = launch_rmsnorm_bf16(last_x, final_norm_w_, d_norm_, 1, h, cfg_.rms_norm_eps, 0.0f, 1.0f, stream);
     if (!ok(st)) return st;
 
-    st = launch_fitq_linear_bf16(lm_head_.code, d_norm_, lm_head_.streams_dev, lm_head_.s_row_dev,
-                                 lm_head_.sign_in_dev, lm_head_.sign_out_dev, d_logits_,
-                                 1, lm_head_.N, lm_head_.K, lm_head_.unit, lm_head_.rot_in, lm_head_.rot_out, stream);
+    if (bf16_weights_mode_) {
+        st = launch_gemm_nt_bf16(d_norm_, lm_head_bf16_dev_, d_logits_, 1, cfg_.vocab_size, h, stream);
+    } else {
+        st = launch_fitq_linear_bf16(lm_head_.code, d_norm_, lm_head_.streams_dev, lm_head_.s_row_dev,
+                                     lm_head_.sign_in_dev, lm_head_.sign_out_dev, d_logits_,
+                                     1, lm_head_.N, lm_head_.K, lm_head_.unit, lm_head_.rot_in, lm_head_.rot_out, stream);
+    }
     if (!ok(st)) return st;
 
     st = launch_argmax_bf16(d_logits_, d_next_tok_, cfg_.vocab_size, stream);

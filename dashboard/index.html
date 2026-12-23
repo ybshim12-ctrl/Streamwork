@@ -152,6 +152,18 @@
       </div>
     </div>
   </div>
+
+  <div class="card" style="margin-top:14px;">
+    <h2>Multi-Modal Safetensors Direct GPU Probe (Zero ComfyUI)</h2>
+    <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:10px;">
+      <button class="secondary" onclick="runProbe('/mnt/c/Users/USER/ComfyUI-Shared/models/text_encoders/qwen_0.6b_ace15.safetensors')">LLM: Qwen3-0.6B BF16</button>
+      <button class="secondary" onclick="runProbe('/mnt/c/Users/USER/ComfyUI-Shared/models/diffusion_models/acestep_v1.5_xl_turbo_bf16.safetensors')">Music: ACE-Step 1.5 XL</button>
+      <button class="secondary" onclick="runProbe('/mnt/c/Users/USER/ComfyUI-Shared/models/diffusion_models/qwen_image_2.1_int8_convrot.safetensors')">Image: Qwen-Image 2.1</button>
+      <button class="secondary" onclick="runProbe('/mnt/c/Users/USER/ComfyUI-Shared/models/diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors')">Video: LTX-2.5 22B</button>
+      <button class="secondary" onclick="runProbe('/mnt/c/Users/USER/ComfyUI-Shared/models/diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors')">Video: MiniMax H3</button>
+    </div>
+    <pre id="probe-out" class="out" style="min-height:64px;">Click any model above to stream weights directly from NVMe into RTX 5090 VRAM and execute a live Tensor Core GEMM.</pre>
+  </div>
 </div>
 
 <script>
@@ -237,6 +249,27 @@ async function runBench() {
   } finally {
     btn.disabled = false;
     btn.textContent = 'Run Live GPU Benchmark';
+  }
+}
+
+async function runProbe(path) {
+  const out = document.getElementById('probe-out');
+  out.textContent = 'Streaming real weights from NVMe -> Pinned RAM -> RTX 5090 VRAM...';
+  try {
+    const r = await fetch('/api/probe', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ path })
+    });
+    const d = await r.json();
+    if (!d.ok) { out.textContent = 'Probe failed: ' + (d.error || 'unknown'); return; }
+    out.textContent =
+      `File: ${d.path} (${d.file_gb.toFixed(2)} GB, ${d.tensor_count} tensors)\n` +
+      `Weight: ${d.tested_tensor} [${d.N}x${d.K}] (${d.tested_dtype})\n` +
+      `NVMe->VRAM: ${d.io_stream_ms.toFixed(2)} ms (${d.io_stream_gbps.toFixed(2)} GB/s) | ` +
+      `RTX GEMM (M=16): ${d.gpu_gemm_ms.toFixed(3)} ms (${d.gpu_gemm_tflops.toFixed(2)} TFLOPS) | L2=${d.output_l2.toFixed(2)}`;
+  } catch (e) {
+    out.textContent = 'Error: ' + e;
   }
 }
 

@@ -726,6 +726,29 @@ __global__ void argmax_bf16_kernel(const __nv_bfloat16* __restrict__ logits,
     if (threadIdx.x == 0) *out_id = s_idx[0];
 }
 
+__global__ void silu_mul_split_bf16_kernel(const __nv_bfloat16* __restrict__ gate,
+                                           const __nv_bfloat16* __restrict__ up,
+                                           __nv_bfloat16* __restrict__ out,
+                                           int64_t n) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    float g = __bfloat162float(gate[idx]);
+    float u = __bfloat162float(up[idx]);
+    out[idx] = __float2bfloat16((g / (1.0f + __expf(-g))) * u);
+}
+
+__global__ void dequant_i8_perrow_to_bf16_kernel(const int8_t* __restrict__ w_i8,
+                                                 const float* __restrict__ w_scale,
+                                                 __nv_bfloat16* __restrict__ w_bf16,
+                                                 int64_t N,
+                                                 int64_t K) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= N * K) return;
+    const int64_t row = idx / K;
+    const float sc = w_scale ? w_scale[row] : 1.0f;
+    w_bf16[idx] = __float2bfloat16(static_cast<float>(w_i8[idx]) * sc);
+}
+
 bool make_dev_code_params(FitqCodeType code, DevCodeParams& out) {
     const FitqCodeSpec* sp = fitq_code_spec(code);
     if (!sp) return false;
@@ -1094,6 +1117,42 @@ Status launch_argmax_bf16(const void* logits_bf16_dev,
     argmax_bf16_kernel<<<1, 256, 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<const __nv_bfloat16*>(logits_bf16_dev), out_token_id_dev, vocab_size);
     return cudaGetLastError() == cudaSuccess ? Status::Ok : Status::DeviceError;
+}
+
+Status launch_silu_mul_split_bf16(const void* gate_dev, const void* up_dev, void* y_dev,
+                                  int64_t numel, void* stream) {
+    if (!gate_dev || !up_dev || !y_dev || numel <= 0) return Status::InvalidArg;
+    const int threads = 256;
+    const int blocks = static_cast<int>((numel + threads - 1) / threads);
+    silu_mul_split_bf16_kernel<<<blocks, threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const __nv_bfloat16*>(gate_dev), static_cast<const __nv_bfloat16*>(up_dev),
+        static_cast<__nv_bfloat16*>(y_dev), numel);
+    return cudaGetLastError() == cudaSuccess ? Status::Ok : Status::DeviceError;
+}
+
+Status launch_gemm_nt_i8_perrow_bf16(const void* a_bf16_dev,
+                                     const int8_t* w_i8_dev,
+                                     const float* w_scale_f32_dev,
+                                     void* y_bf16_dev,
+                                     int64_t M,
+                                     int64_t N,
+                                     int64_t K,
+                                     void* stream) {
+    if (!a_bf16_dev || !w_i8_dev || !y_bf16_dev) return Status::InvalidArg;
+    if (M <= 0 || N <= 0 || K <= 0) return Status::ShapeError;
+    const size_t w_bytes = static_cast<size_t>(N * K) * sizeof(__nv_bfloat16);
+    void* w_bf16 = g_weight_ws.ensure(w_bytes);
+    if (!w_bf16) return Status::OutOfMemory;
+
+    auto cu_stream = static_cast<cudaStream_t>(stream);
+    const int threads = 256;
+    const int blocks = static_cast<int>((N * K + threads - 1) / threads);
+    dequant_i8_perrow_to_bf16_kernel<<<blocks, threads, 0, cu_stream>>>(
+        w_i8_dev, w_scale_f32_dev, static_cast<__nv_bfloat16*>(w_bf16), N, K);
+    if (cudaGetLastError() != cudaSuccess) return Status::DeviceError;
+    return run_cublaslt_gemm_bf16(a_bf16_dev, w_bf16, y_bf16_dev, M, N, K, cu_stream) == CUBLAS_STATUS_SUCCESS
+               ? Status::Ok
+               : Status::DeviceError;
 }
 
 }  // namespace streamwork

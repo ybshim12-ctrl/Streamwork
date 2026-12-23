@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(Streamwork VERSION 0.2.0 LANGUAGES CXX CUDA)
+project(Streamwork VERSION 0.3.0 LANGUAGES CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -13,6 +13,7 @@ find_package(CUDAToolkit REQUIRED)
 add_library(streamwork STATIC
     src/runtime.cpp
     src/fitq_format.cpp
+    src/safetensors.cpp
     src/tokenizer.cpp
     src/model_runner.cpp
     src/cuda_kernels.cu
@@ -46,6 +47,11 @@ target_link_libraries(test_streamwork PRIVATE streamwork)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../fitq-spec/vectors/rows.fitq")
     target_compile_definitions(test_streamwork PRIVATE
         SW_FITQ_VECTORS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../fitq-spec/vectors"
+    )
+endif()
+if(EXISTS "/mnt/c/Users/USER/ComfyUI-Shared/models/text_encoders/qwen_0.6b_ace15.safetensors")
+    target_compile_definitions(test_streamwork PRIVATE
+        SW_COMFYUI_MODELS_DIR="/mnt/c/Users/USER/ComfyUI-Shared/models"
     )
 endif()
 

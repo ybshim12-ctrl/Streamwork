@@ -8,6 +8,7 @@
 
 #include "streamwork/fitq_format.hpp"
 #include "streamwork/runtime.hpp"
+#include "streamwork/safetensors.hpp"
 #include "streamwork/tokenizer.hpp"
 #include "streamwork/types.hpp"
 
@@ -51,6 +52,22 @@ struct BenchSnapshot {
     bool   valid = false;
 };
 
+struct SafetensorsProbeResult {
+    std::string path;
+    uint64_t file_bytes = 0;
+    size_t tensor_count = 0;
+    std::string tested_tensor;
+    std::string tested_dtype;
+    int64_t N = 0;
+    int64_t K = 0;
+    double io_stream_ms = 0.0;
+    double io_stream_gbps = 0.0;
+    double gpu_gemm_ms = 0.0;
+    double gpu_gemm_tflops = 0.0;
+    double output_l2 = 0.0;
+    bool finite_ok = false;
+};
+
 struct TelemetrySnapshot {
     std::string gpu_name;
     int32_t sm_major = 0;
@@ -89,8 +106,18 @@ struct FitqMatrixGpu {
 struct LayerGpu {
     void* attn_norm_w = nullptr;  // BF16 [hidden]
     void* ffn_norm_w = nullptr;   // BF16 [hidden]
+    void* q_norm_w = nullptr;     // optional BF16 [head_dim] (Qwen3)
+    void* k_norm_w = nullptr;     // optional BF16 [head_dim] (Qwen3)
     FitqMatrixGpu w_q, w_k, w_v, w_o;
     FitqMatrixGpu w_gate_up, w_down;
+    // Direct BF16 weights (for Safetensors BF16 LLM checkpoints like Qwen3-0.6B)
+    void* bf16_q = nullptr;
+    void* bf16_k = nullptr;
+    void* bf16_v = nullptr;
+    void* bf16_o = nullptr;
+    void* bf16_gate = nullptr;
+    void* bf16_up = nullptr;
+    void* bf16_down = nullptr;
     void* k_cache = nullptr;      // BF16 [max_seq_len, n_kv_heads * head_dim]
     void* v_cache = nullptr;      // BF16 [max_seq_len, n_kv_heads * head_dim]
 };
@@ -108,6 +135,12 @@ public:
 
     // Load a real FITQ v1.0 container (.fitq) + optional tokenizer.json
     Status load_fitq_file(const std::string& fitq_path, const std::string& tokenizer_path = "");
+
+    // Load a real pretrained Qwen3 BF16 .safetensors LLM (e.g. qwen_0.6b_ace15.safetensors)
+    Status load_qwen_safetensors(const std::string& safetensors_path, const std::string& tokenizer_path = "");
+
+    // Stream & execute a real GPU Tensor Core probe on any .safetensors file (LLM / Music / Image / Video)
+    Status probe_safetensors_gpu(const std::string& safetensors_path, SafetensorsProbeResult& out);
 
     void unload();
 
@@ -129,11 +162,14 @@ private:
     bool loaded_ = false;
     std::string gpu_name_;
 
-    // Embedding (FITQ int8row) + Final Norm + LM Head (FITQ packed)
+    // Embedding (FITQ int8row or BF16 Safetensors) + Final Norm + LM Head
+    bool      bf16_weights_mode_ = false;
     uint8_t*  emb_u8_dev_ = nullptr;
     uint16_t* emb_scale_dev_ = nullptr;
+    void*     emb_bf16_dev_ = nullptr;
     void*     final_norm_w_ = nullptr;
     FitqMatrixGpu lm_head_{};
+    void*     lm_head_bf16_dev_ = nullptr;
     std::vector<LayerGpu> layers_;
 
     // Reusable activation buffers on GPU

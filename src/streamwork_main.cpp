@@ -170,6 +170,9 @@ int main(int argc, char** argv) {
     std::string prompt = "Streamwork CUDA FITQ v1.0";
     int max_tokens = 32;
     std::string dashboard_path = SW_DEFAULT_DASHBOARD_PATH;
+    std::string qwen_safetensors_path;
+    std::string tokenizer_path;
+    std::string probe_path;
     ModelConfig cfg;
     cfg.name = "streamwork-fitq-t4-demo";
     cfg.primary_code = FitqCodeType::T4;
@@ -188,6 +191,9 @@ int main(int argc, char** argv) {
         else if (arg == "--prompt" && i + 1 < argc) prompt = argv[++i];
         else if (arg == "--max-tokens" && i + 1 < argc) max_tokens = std::stoi(argv[++i]);
         else if (arg == "--dashboard" && i + 1 < argc) dashboard_path = argv[++i];
+        else if (arg == "--qwen-safetensors" && i + 1 < argc) qwen_safetensors_path = argv[++i];
+        else if (arg == "--tokenizer" && i + 1 < argc) tokenizer_path = argv[++i];
+        else if (arg == "--probe" && i + 1 < argc) probe_path = argv[++i];
         else if (arg == "--layers" && i + 1 < argc) cfg.num_layers = std::stoi(argv[++i]);
         else if (arg == "--hidden" && i + 1 < argc) cfg.hidden_size = std::stoi(argv[++i]);
         else if (arg == "--code" && i + 1 < argc) {
@@ -203,8 +209,32 @@ int main(int argc, char** argv) {
     init_kernel_caches();
 
     ModelRunner runner(&ctx);
-    if (!ok(runner.load_synthetic_fitq(cfg))) {
-        std::cerr << "[Streamwork] Failed to load FITQ model onto GPU.\n";
+    if (!probe_path.empty()) {
+        SafetensorsProbeResult pr{};
+        if (!ok(runner.probe_safetensors_gpu(probe_path, pr))) {
+            std::cerr << "[Streamwork] Failed to probe safetensors: " << probe_path << "\n";
+            release_kernel_caches();
+            ctx.shutdown();
+            return 1;
+        }
+        std::cout << std::fixed << std::setprecision(2)
+                  << "=== Streamwork Safetensors GPU Probe ===\n"
+                  << "File          : " << pr.path << " (" << (pr.file_bytes / (1024.0 * 1024.0 * 1024.0)) << " GB)\n"
+                  << "Tensors       : " << pr.tensor_count << "\n"
+                  << "Tested Weight : " << pr.tested_tensor << " [" << pr.N << "x" << pr.K << "] (" << pr.tested_dtype << ")\n"
+                  << "NVMe->VRAM    : " << pr.io_stream_ms << " ms (" << pr.io_stream_gbps << " GB/s)\n"
+                  << "RTX GEMM M=16 : " << pr.gpu_gemm_ms << " ms (" << pr.gpu_gemm_tflops << " TFLOPS)\n"
+                  << "Output L2     : " << pr.output_l2 << " (finite=" << (pr.finite_ok ? "YES" : "NO") << ")\n";
+        release_kernel_caches();
+        ctx.shutdown();
+        return 0;
+    }
+
+    Status load_st = !qwen_safetensors_path.empty()
+                         ? runner.load_qwen_safetensors(qwen_safetensors_path, tokenizer_path)
+                         : runner.load_synthetic_fitq(cfg);
+    if (!ok(load_st)) {
+        std::cerr << "[Streamwork] Failed to load model onto GPU.\n";
         release_kernel_caches();
         ctx.shutdown();
         return 1;
@@ -285,6 +315,27 @@ int main(int argc, char** argv) {
                 send_http(cfd, 200, "OK", "application/json", build_status_json(runner.telemetry()));
             } else {
                 send_http(cfd, 500, "Internal Server Error", "application/json", "{\"error\":\"bench failed\"}");
+            }
+        } else if (method == "POST" && path == "/api/probe") {
+            std::string st_path = extract_json_string(body, "path", "");
+            SafetensorsProbeResult pr{};
+            if (!st_path.empty() && ok(runner.probe_safetensors_gpu(st_path, pr))) {
+                std::ostringstream os;
+                os << std::fixed << std::setprecision(3)
+                   << "{\"ok\":true,\"path\":\"" << json_escape(pr.path) << "\","
+                   << "\"file_gb\":" << (pr.file_bytes / (1024.0 * 1024.0 * 1024.0)) << ","
+                   << "\"tensor_count\":" << pr.tensor_count << ","
+                   << "\"tested_tensor\":\"" << json_escape(pr.tested_tensor) << "\","
+                   << "\"tested_dtype\":\"" << json_escape(pr.tested_dtype) << "\","
+                   << "\"N\":" << pr.N << ",\"K\":" << pr.K << ","
+                   << "\"io_stream_ms\":" << pr.io_stream_ms << ","
+                   << "\"io_stream_gbps\":" << pr.io_stream_gbps << ","
+                   << "\"gpu_gemm_ms\":" << pr.gpu_gemm_ms << ","
+                   << "\"gpu_gemm_tflops\":" << pr.gpu_gemm_tflops << ","
+                   << "\"output_l2\":" << pr.output_l2 << "}";
+                send_http(cfd, 200, "OK", "application/json", os.str());
+            } else {
+                send_http(cfd, 400, "Bad Request", "application/json", "{\"ok\":false,\"error\":\"probe failed or invalid path\"}");
             }
         } else if (method == "POST" && (path == "/api/generate" || path == "/v1/chat/completions")) {
             std::string p = extract_json_string(body, "prompt", "");

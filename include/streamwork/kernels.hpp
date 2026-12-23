@@ -180,4 +180,21 @@ Status launch_argmax_bf16(const void* logits_bf16_dev,
                           int64_t vocab_size,
                           void* stream);
 
+// Split-input SwiGLU: out[i] = silu(gate[i]) * up[i] (for Qwen / ACE-Step separate gate_proj & up_proj)
+Status launch_silu_mul_split_bf16(const void* gate_dev,
+                                  const void* up_dev,
+                                  void* y_dev,
+                                  int64_t numel,
+                                  void* stream);
+
+// Per-row INT8 (ComfyUI int8_convrot) dequantize + cuBLASLt BF16 Tensor Core GEMM
+Status launch_gemm_nt_i8_perrow_bf16(const void* a_bf16_dev,
+                                     const int8_t* w_i8_dev,
+                                     const float* w_scale_f32_dev,
+                                     void* y_bf16_dev,
+                                     int64_t M,
+                                     int64_t N,
+                                     int64_t K,
+                                     void* stream);
+
 }  // namespace streamwork

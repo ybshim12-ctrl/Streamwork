@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(Streamwork VERSION 0.1.0 LANGUAGES CXX CUDA)
+project(Streamwork VERSION 0.2.0 LANGUAGES CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -13,6 +13,8 @@ find_package(CUDAToolkit REQUIRED)
 add_library(streamwork STATIC
     src/runtime.cpp
     src/fitq_format.cpp
+    src/tokenizer.cpp
+    src/model_runner.cpp
     src/cuda_kernels.cu
 )
 
@@ -28,6 +30,13 @@ target_include_directories(streamwork PUBLIC
 target_link_libraries(streamwork PUBLIC
     CUDA::cudart
     CUDA::cublasLt
+)
+
+add_executable(streamwork_server src/streamwork_main.cpp)
+set_target_properties(streamwork_server PROPERTIES OUTPUT_NAME "streamwork")
+target_link_libraries(streamwork_server PRIVATE streamwork)
+target_compile_definitions(streamwork_server PRIVATE
+    SW_DEFAULT_DASHBOARD_PATH="${CMAKE_CURRENT_SOURCE_DIR}/dashboard/index.html"
 )
 
 enable_testing()

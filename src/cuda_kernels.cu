@@ -568,6 +568,164 @@ __global__ void tp_allreduce_p2p_bf16_kernel(__nv_bfloat16* __restrict__ local_b
     local_buf[idx] = __float2bfloat16(sum);
 }
 
+// -------------------- Inference Loop Kernels --------------------
+
+__global__ void embed_lookup_int8row_bf16_kernel(const int32_t* __restrict__ token_ids,
+                                                 const uint8_t* __restrict__ u8_table,
+                                                 const uint16_t* __restrict__ scale_f16,
+                                                 __nv_bfloat16* __restrict__ out,
+                                                 int64_t M,
+                                                 int64_t dim,
+                                                 int64_t vocab_size) {
+    const int64_t m = blockIdx.y;
+    const int64_t c = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (m >= M || c >= dim) return;
+    int32_t tok = token_ids[m];
+    if (tok < 0 || tok >= vocab_size) {
+        out[m * dim + c] = __float2bfloat16(0.0f);
+        return;
+    }
+    __half hs = *reinterpret_cast<const __half*>(&scale_f16[tok]);
+    float sc = __half2float(hs);
+    float q = static_cast<float>(static_cast<int>(u8_table[static_cast<size_t>(tok) * dim + c]) - 128);
+    out[m * dim + c] = __float2bfloat16(sc * q);
+}
+
+__global__ void embed_lookup_bf16_kernel(const int32_t* __restrict__ token_ids,
+                                         const __nv_bfloat16* __restrict__ wte,
+                                         __nv_bfloat16* __restrict__ out,
+                                         int64_t M,
+                                         int64_t dim,
+                                         int64_t vocab_size) {
+    const int64_t m = blockIdx.y;
+    const int64_t c = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (m >= M || c >= dim) return;
+    int32_t tok = token_ids[m];
+    out[m * dim + c] = (tok >= 0 && tok < vocab_size)
+                           ? wte[static_cast<size_t>(tok) * dim + c]
+                           : __float2bfloat16(0.0f);
+}
+
+__global__ void add_bf16_kernel(const __nv_bfloat16* __restrict__ a,
+                                const __nv_bfloat16* __restrict__ b,
+                                __nv_bfloat16* __restrict__ out,
+                                int64_t n) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    out[idx] = __float2bfloat16(__bfloat162float(a[idx]) + __bfloat162float(b[idx]));
+}
+
+__global__ void kv_store_bf16_kernel(const __nv_bfloat16* __restrict__ k_in,
+                                     const __nv_bfloat16* __restrict__ v_in,
+                                     const int32_t* __restrict__ positions,
+                                     __nv_bfloat16* __restrict__ k_cache,
+                                     __nv_bfloat16* __restrict__ v_cache,
+                                     int64_t M,
+                                     int64_t kv_stride,
+                                     int64_t max_seq_len) {
+    const int64_t m = blockIdx.y;
+    const int64_t c = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (m >= M || c >= kv_stride) return;
+    int32_t pos = positions[m];
+    if (pos < 0 || pos >= max_seq_len) return;
+    k_cache[static_cast<size_t>(pos) * kv_stride + c] = k_in[static_cast<size_t>(m) * kv_stride + c];
+    v_cache[static_cast<size_t>(pos) * kv_stride + c] = v_in[static_cast<size_t>(m) * kv_stride + c];
+}
+
+__global__ void gqa_causal_bf16_kernel(const __nv_bfloat16* __restrict__ q,
+                                       const __nv_bfloat16* __restrict__ k_cache,
+                                       const __nv_bfloat16* __restrict__ v_cache,
+                                       const int32_t* __restrict__ q_positions,
+                                       __nv_bfloat16* __restrict__ out,
+                                       int n_heads,
+                                       int n_kv_heads,
+                                       int head_dim,
+                                       int kv_len,
+                                       float attn_scale) {
+    const int head = blockIdx.x;
+    const int m = blockIdx.y;
+    const int kv_head = head / (n_heads / n_kv_heads);
+    const int q_pos = q_positions[m];
+    const int limit = (q_pos + 1 < kv_len) ? (q_pos + 1) : kv_len;
+
+    extern __shared__ float smem[];  // size: kv_len
+    const __nv_bfloat16* q_vec = q + (static_cast<size_t>(m) * n_heads + head) * head_dim;
+
+    for (int t = threadIdx.x; t < limit; t += blockDim.x) {
+        const __nv_bfloat16* k_vec =
+            k_cache + (static_cast<size_t>(t) * n_kv_heads + kv_head) * head_dim;
+        float dot = 0.0f;
+        for (int d = 0; d < head_dim; ++d) {
+            dot += __bfloat162float(q_vec[d]) * __bfloat162float(k_vec[d]);
+        }
+        smem[t] = dot * attn_scale;
+    }
+    __syncthreads();
+
+    __shared__ float s_max;
+    if (threadIdx.x == 0) {
+        float mx = -1e30f;
+        for (int t = 0; t < limit; ++t) mx = fmaxf(mx, smem[t]);
+        s_max = mx;
+    }
+    __syncthreads();
+
+    float sum_exp = 0.0f;
+    for (int t = threadIdx.x; t < limit; t += blockDim.x) {
+        float e = __expf(smem[t] - s_max);
+        smem[t] = e;
+        sum_exp += e;
+    }
+    sum_exp = block_reduce_sum(sum_exp);
+    __shared__ float s_inv_sum;
+    if (threadIdx.x == 0) s_inv_sum = 1.0f / (sum_exp + 1e-12f);
+    __syncthreads();
+
+    __nv_bfloat16* out_vec = out + (static_cast<size_t>(m) * n_heads + head) * head_dim;
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        float acc = 0.0f;
+        for (int t = 0; t < limit; ++t) {
+            const __nv_bfloat16* v_vec =
+                v_cache + (static_cast<size_t>(t) * n_kv_heads + kv_head) * head_dim;
+            acc += (smem[t] * s_inv_sum) * __bfloat162float(v_vec[d]);
+        }
+        out_vec[d] = __float2bfloat16(acc);
+    }
+}
+
+__global__ void argmax_bf16_kernel(const __nv_bfloat16* __restrict__ logits,
+                                   int32_t* __restrict__ out_id,
+                                   int64_t vocab_size) {
+    __shared__ float s_val[256];
+    __shared__ int32_t s_idx[256];
+
+    float best_v = -1e30f;
+    int32_t best_i = 0;
+    for (int64_t i = threadIdx.x; i < vocab_size; i += blockDim.x) {
+        float v = __bfloat162float(logits[i]);
+        if (v > best_v || (v == best_v && static_cast<int32_t>(i) < best_i)) {
+            best_v = v;
+            best_i = static_cast<int32_t>(i);
+        }
+    }
+    s_val[threadIdx.x] = best_v;
+    s_idx[threadIdx.x] = best_i;
+    __syncthreads();
+
+    for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            float rv = s_val[threadIdx.x + stride];
+            int32_t ri = s_idx[threadIdx.x + stride];
+            if (rv > s_val[threadIdx.x] || (rv == s_val[threadIdx.x] && ri < s_idx[threadIdx.x])) {
+                s_val[threadIdx.x] = rv;
+                s_idx[threadIdx.x] = ri;
+            }
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) *out_id = s_idx[0];
+}
+
 bool make_dev_code_params(FitqCodeType code, DevCodeParams& out) {
     const FitqCodeSpec* sp = fitq_code_spec(code);
     if (!sp) return false;
@@ -834,6 +992,107 @@ Status launch_all_reduce_host_bf16(void* local_dev, const void* pinned_peer_host
     tp_allreduce_p2p_bf16_kernel<<<blocks, threads, 0, cu_stream>>>(
         static_cast<__nv_bfloat16*>(local_dev), static_cast<const __nv_bfloat16*>(dev_stage), numel);
     cudaEventRecord(done_ev, cu_stream);
+    return cudaGetLastError() == cudaSuccess ? Status::Ok : Status::DeviceError;
+}
+
+Status launch_embed_lookup_int8row_bf16(const int32_t* token_ids_dev,
+                                        const uint8_t* u8_table_dev,
+                                        const uint16_t* scale_f16_dev,
+                                        void* out_bf16_dev,
+                                        int64_t M,
+                                        int64_t dim,
+                                        int64_t vocab_size,
+                                        void* stream) {
+    if (!token_ids_dev || !u8_table_dev || !scale_f16_dev || !out_bf16_dev) return Status::InvalidArg;
+    if (M <= 0 || dim <= 0 || vocab_size <= 0) return Status::ShapeError;
+    const int threads = 256;
+    dim3 grid(static_cast<unsigned>((dim + threads - 1) / threads), static_cast<unsigned>(M));
+    embed_lookup_int8row_bf16_kernel<<<grid, threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        token_ids_dev, u8_table_dev, scale_f16_dev, static_cast<__nv_bfloat16*>(out_bf16_dev),
+        M, dim, vocab_size);
+    return cudaGetLastError() == cudaSuccess ? Status::Ok : Status::DeviceError;
+}
+
+Status launch_embed_lookup_bf16(const int32_t* token_ids_dev,
+                                const void* wte_bf16_dev,
+                                void* out_bf16_dev,
+                                int64_t M,
+                                int64_t dim,
+                                int64_t vocab_size,
+                                void* stream) {
+    if (!token_ids_dev || !wte_bf16_dev || !out_bf16_dev) return Status::InvalidArg;
+    if (M <= 0 || dim <= 0 || vocab_size <= 0) return Status::ShapeError;
+    const int threads = 256;
+    dim3 grid(static_cast<unsigned>((dim + threads - 1) / threads), static_cast<unsigned>(M));
+    embed_lookup_bf16_kernel<<<grid, threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        token_ids_dev, static_cast<const __nv_bfloat16*>(wte_bf16_dev),
+        static_cast<__nv_bfloat16*>(out_bf16_dev), M, dim, vocab_size);
+    return cudaGetLastError() == cudaSuccess ? Status::Ok : Status::DeviceError;
+}
+
+Status launch_add_bf16(const void* a_dev, const void* b_dev, void* out_dev, int64_t numel, void* stream) {
+    if (!a_dev || !b_dev || !out_dev || numel <= 0) return Status::InvalidArg;
+    const int threads = 256;
+    const int blocks = static_cast<int>((numel + threads - 1) / threads);
+    add_bf16_kernel<<<blocks, threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const __nv_bfloat16*>(a_dev), static_cast<const __nv_bfloat16*>(b_dev),
+        static_cast<__nv_bfloat16*>(out_dev), numel);
+    return cudaGetLastError() == cudaSuccess ? Status::Ok : Status::DeviceError;
+}
+
+Status launch_kv_store_bf16(const void* k_in_dev,
+                            const void* v_in_dev,
+                            const int32_t* positions_dev,
+                            void* k_cache_dev,
+                            void* v_cache_dev,
+                            int64_t M,
+                            int64_t n_kv_heads,
+                            int64_t head_dim,
+                            int64_t max_seq_len,
+                            void* stream) {
+    if (!k_in_dev || !v_in_dev || !positions_dev || !k_cache_dev || !v_cache_dev) return Status::InvalidArg;
+    if (M <= 0 || n_kv_heads <= 0 || head_dim <= 0 || max_seq_len <= 0) return Status::ShapeError;
+    const int64_t kv_stride = n_kv_heads * head_dim;
+    const int threads = 256;
+    dim3 grid(static_cast<unsigned>((kv_stride + threads - 1) / threads), static_cast<unsigned>(M));
+    kv_store_bf16_kernel<<<grid, threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const __nv_bfloat16*>(k_in_dev), static_cast<const __nv_bfloat16*>(v_in_dev),
+        positions_dev, static_cast<__nv_bfloat16*>(k_cache_dev), static_cast<__nv_bfloat16*>(v_cache_dev),
+        M, kv_stride, max_seq_len);
+    return cudaGetLastError() == cudaSuccess ? Status::Ok : Status::DeviceError;
+}
+
+Status launch_gqa_causal_bf16(const void* q_dev,
+                              const void* k_cache_dev,
+                              const void* v_cache_dev,
+                              const int32_t* q_positions_dev,
+                              void* out_dev,
+                              int64_t M,
+                              int64_t n_heads,
+                              int64_t n_kv_heads,
+                              int64_t head_dim,
+                              int64_t kv_len,
+                              float attn_scale,
+                              void* stream) {
+    if (!q_dev || !k_cache_dev || !v_cache_dev || !q_positions_dev || !out_dev) return Status::InvalidArg;
+    if (M <= 0 || n_heads <= 0 || n_kv_heads <= 0 || head_dim <= 0 || kv_len <= 0) return Status::ShapeError;
+    const size_t smem_bytes = static_cast<size_t>(kv_len) * sizeof(float);
+    dim3 grid(static_cast<unsigned>(n_heads), static_cast<unsigned>(M));
+    gqa_causal_bf16_kernel<<<grid, 256, smem_bytes, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const __nv_bfloat16*>(q_dev), static_cast<const __nv_bfloat16*>(k_cache_dev),
+        static_cast<const __nv_bfloat16*>(v_cache_dev), q_positions_dev,
+        static_cast<__nv_bfloat16*>(out_dev), static_cast<int>(n_heads), static_cast<int>(n_kv_heads),
+        static_cast<int>(head_dim), static_cast<int>(kv_len), attn_scale);
+    return cudaGetLastError() == cudaSuccess ? Status::Ok : Status::DeviceError;
+}
+
+Status launch_argmax_bf16(const void* logits_bf16_dev,
+                          int32_t* out_token_id_dev,
+                          int64_t vocab_size,
+                          void* stream) {
+    if (!logits_bf16_dev || !out_token_id_dev || vocab_size <= 0) return Status::InvalidArg;
+    argmax_bf16_kernel<<<1, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const __nv_bfloat16*>(logits_bf16_dev), out_token_id_dev, vocab_size);
     return cudaGetLastError() == cudaSuccess ? Status::Ok : Status::DeviceError;
 }
 

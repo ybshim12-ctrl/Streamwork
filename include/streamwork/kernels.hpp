@@ -120,4 +120,64 @@ Status launch_all_reduce_host_bf16(void* local_dev,
                                    int64_t numel,
                                    void* stream);
 
+// -------------------- Inference Loop Kernels (Embed, KV Store, Prefill Attn, Sampler) --------------------
+
+// FITQ `int8row` embedding lookup: out[m, c] = scale_f16[tok] * (u8[tok, c] - 128)
+Status launch_embed_lookup_int8row_bf16(const int32_t* token_ids_dev,
+                                        const uint8_t* u8_table_dev,
+                                        const uint16_t* scale_f16_dev,
+                                        void* out_bf16_dev,
+                                        int64_t M,
+                                        int64_t dim,
+                                        int64_t vocab_size,
+                                        void* stream);
+
+// Standard BF16 embedding lookup: out[m, c] = wte_bf16[tok, c]
+Status launch_embed_lookup_bf16(const int32_t* token_ids_dev,
+                                const void* wte_bf16_dev,
+                                void* out_bf16_dev,
+                                int64_t M,
+                                int64_t dim,
+                                int64_t vocab_size,
+                                void* stream);
+
+// Elementwise residual add: out = a + b
+Status launch_add_bf16(const void* a_dev,
+                       const void* b_dev,
+                       void* out_dev,
+                       int64_t numel,
+                       void* stream);
+
+// Store K and V [M, n_kv_heads, head_dim] into KV cache at token positions[M]
+Status launch_kv_store_bf16(const void* k_in_dev,
+                            const void* v_in_dev,
+                            const int32_t* positions_dev,
+                            void* k_cache_dev,
+                            void* v_cache_dev,
+                            int64_t M,
+                            int64_t n_kv_heads,
+                            int64_t head_dim,
+                            int64_t max_seq_len,
+                            void* stream);
+
+// Causal GQA prefill/decode attention over contiguous KV cache [max_seq_len, n_kv_heads, head_dim]
+Status launch_gqa_causal_bf16(const void* q_dev,
+                              const void* k_cache_dev,
+                              const void* v_cache_dev,
+                              const int32_t* q_positions_dev,
+                              void* out_dev,
+                              int64_t M,
+                              int64_t n_heads,
+                              int64_t n_kv_heads,
+                              int64_t head_dim,
+                              int64_t kv_len,
+                              float attn_scale,
+                              void* stream);
+
+// GPU greedy / temperature-scaled argmax sampler on last-token logits [vocab_size]
+Status launch_argmax_bf16(const void* logits_bf16_dev,
+                          int32_t* out_token_id_dev,
+                          int64_t vocab_size,
+                          void* stream);
+
 }  // namespace streamwork

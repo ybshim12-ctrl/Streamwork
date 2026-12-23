@@ -12,6 +12,7 @@
 
 #include "streamwork/fitq_format.hpp"
 #include "streamwork/kernels.hpp"
+#include "streamwork/model_runner.hpp"
 #include "streamwork/runtime.hpp"
 
 using namespace streamwork;
@@ -365,6 +366,32 @@ int main() {
     test_fitq_7codes_bit_exact(ctx);
     test_fitq_official_containers_and_linear(ctx);
     test_runtime_and_benchmarks(ctx);
+
+    // 4. End-to-End FITQ ModelRunner GPU Prefill + Autoregressive Decode Test
+    {
+        ModelRunner runner(&ctx);
+        ModelConfig cfg;
+        cfg.num_layers = 4;
+        cfg.hidden_size = 512;
+        cfg.intermediate_size = 1024;
+        cfg.num_heads = 8;
+        cfg.num_kv_heads = 2;
+        cfg.head_dim = 64;
+        cfg.vocab_size = 512;
+        cfg.primary_code = FitqCodeType::T4;
+        assert(ok(runner.load_synthetic_fitq(cfg)));
+
+        GenerateResult res;
+        assert(ok(runner.generate("Streamwork CUDA FITQ v1.0", 24, res)));
+        assert(res.prompt_tokens.size() == 25);
+        assert(!res.output_tokens.empty());
+        TelemetrySnapshot snap = runner.telemetry();
+        assert(snap.model_loaded && snap.total_requests == 1 && snap.vram_used_bytes > 0);
+        std::cout << std::fixed << std::setprecision(2)
+                  << "[PASS] E2E FITQ ModelRunner GPU prefill+decode ("
+                  << res.output_tokens.size() << " toks, TTFT=" << res.ttft_ms
+                  << " ms, decode=" << res.decode_tok_s << " tok/s)\n";
+    }
 
     release_kernel_caches();
     ctx.shutdown();

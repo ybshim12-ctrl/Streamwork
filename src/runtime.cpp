@@ -142,6 +142,49 @@ Status DeviceContext::wait_event(void* stream, void* event) {
                : Status::DeviceError;
 }
 
+void DeviceContext::set_vram_budget(uint64_t budget_bytes) {
+    std::lock_guard<std::mutex> lk(vram_mu_);
+    vram_budget_bytes_ = budget_bytes;
+}
+
+uint64_t DeviceContext::vram_allocated_bytes() const {
+    std::lock_guard<std::mutex> lk(vram_mu_);
+    return vram_allocated_bytes_;
+}
+
+uint64_t DeviceContext::vram_peak_bytes() const {
+    std::lock_guard<std::mutex> lk(vram_mu_);
+    return vram_peak_bytes_;
+}
+
+Status DeviceContext::vram_alloc(void** ptr, size_t bytes) {
+    if (!ptr) return Status::InvalidArg;
+    *ptr = nullptr;
+    if (bytes == 0) return Status::Ok;
+    std::lock_guard<std::mutex> lk(vram_mu_);
+    if (vram_budget_bytes_ > 0 && vram_allocated_bytes_ + bytes > vram_budget_bytes_) {
+        return Status::OutOfMemory;
+    }
+    void* p = nullptr;
+    if (cudaMalloc(&p, bytes) != cudaSuccess) return Status::OutOfMemory;
+    vram_allocs_[p] = bytes;
+    vram_allocated_bytes_ += bytes;
+    if (vram_allocated_bytes_ > vram_peak_bytes_) vram_peak_bytes_ = vram_allocated_bytes_;
+    *ptr = p;
+    return Status::Ok;
+}
+
+void DeviceContext::vram_free(void* ptr) {
+    if (!ptr) return;
+    std::lock_guard<std::mutex> lk(vram_mu_);
+    auto it = vram_allocs_.find(ptr);
+    if (it != vram_allocs_.end()) {
+        vram_allocated_bytes_ -= it->second;
+        vram_allocs_.erase(it);
+    }
+    cudaFree(ptr);
+}
+
 // -------------------- PinnedHostPool --------------------
 
 PinnedHostPool::PinnedHostPool(size_t budget_bytes) : budget_bytes_(budget_bytes) {}

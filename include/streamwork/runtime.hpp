@@ -54,10 +54,23 @@ public:
     Status record_event(void* event, void* stream);
     Status wait_event(void* stream, void* event);
 
+    // Hard VRAM budget enforcement (0 = unlimited)
+    void set_vram_budget(uint64_t budget_bytes);
+    uint64_t vram_budget_bytes() const { return vram_budget_bytes_; }
+    uint64_t vram_allocated_bytes() const;
+    uint64_t vram_peak_bytes() const;
+    Status vram_alloc(void** ptr, size_t bytes);
+    void vram_free(void* ptr);
+
 private:
     bool initialized_ = false;
     DeviceFacts facts_{};
     StreamSet streams_{};
+    uint64_t vram_budget_bytes_ = 0;
+    uint64_t vram_allocated_bytes_ = 0;
+    uint64_t vram_peak_bytes_ = 0;
+    mutable std::mutex vram_mu_;
+    std::unordered_map<void*, size_t> vram_allocs_;
 };
 
 class PinnedHostPool {

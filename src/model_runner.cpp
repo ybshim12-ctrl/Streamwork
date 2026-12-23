@@ -96,8 +96,8 @@ Status ModelRunner::alloc_activations() {
     const size_t kv_dim = static_cast<size_t>(cfg_.num_kv_heads * cfg_.head_dim);
     const size_t v = static_cast<size_t>(cfg_.vocab_size);
 
-    auto alloc = [](void** p, size_t bytes) -> bool {
-        return cudaMalloc(p, bytes) == cudaSuccess;
+    auto alloc = [&](void** p, size_t bytes) -> bool {
+        return ok(ctx_->vram_alloc(p, bytes));
     };
 
     if (!alloc(reinterpret_cast<void**>(&d_tokens_), max_m * sizeof(int32_t)) ||
@@ -120,8 +120,8 @@ Status ModelRunner::alloc_activations() {
 }
 
 void ModelRunner::free_activations() {
-    auto safe_free = [](auto*& p) {
-        if (p) { cudaFree(p); p = nullptr; }
+    auto safe_free = [&](auto*& p) {
+        if (p) { ctx_->vram_free(p); p = nullptr; }
     };
     safe_free(d_tokens_);
     safe_free(d_positions_);
@@ -141,27 +141,33 @@ void ModelRunner::free_activations() {
 void ModelRunner::unload() {
     std::lock_guard<std::mutex> lk(mu_);
     free_activations();
-    if (emb_u8_dev_) { cudaFree(emb_u8_dev_); emb_u8_dev_ = nullptr; }
-    if (emb_scale_dev_) { cudaFree(emb_scale_dev_); emb_scale_dev_ = nullptr; }
-    if (emb_bf16_dev_) { cudaFree(emb_bf16_dev_); emb_bf16_dev_ = nullptr; }
-    if (final_norm_w_) { cudaFree(final_norm_w_); final_norm_w_ = nullptr; }
-    free_fitq_matrix(lm_head_);
-    if (lm_head_bf16_dev_ && lm_head_bf16_dev_ != emb_bf16_dev_) { cudaFree(lm_head_bf16_dev_); }
+    if (emb_u8_dev_) { ctx_->vram_free(emb_u8_dev_); emb_u8_dev_ = nullptr; }
+    if (emb_scale_dev_) { ctx_->vram_free(emb_scale_dev_); emb_scale_dev_ = nullptr; }
+    if (lm_head_bf16_dev_ && lm_head_bf16_dev_ != emb_bf16_dev_) { ctx_->vram_free(lm_head_bf16_dev_); }
     lm_head_bf16_dev_ = nullptr;
+    if (emb_bf16_dev_) { ctx_->vram_free(emb_bf16_dev_); emb_bf16_dev_ = nullptr; }
+    if (final_norm_w_) { ctx_->vram_free(final_norm_w_); final_norm_w_ = nullptr; }
+    free_fitq_matrix(lm_head_);
+    for (int s = 0; s < 2; ++s) {
+        if (layer_slab_dev_[s]) { ctx_->vram_free(layer_slab_dev_[s]); layer_slab_dev_[s] = nullptr; }
+        if (slab_ready_ev_[s]) { ctx_->destroy_event(slab_ready_ev_[s]); slab_ready_ev_[s] = nullptr; }
+        if (slab_done_ev_[s]) { ctx_->destroy_event(slab_done_ev_[s]); slab_done_ev_[s] = nullptr; }
+    }
     for (auto& l : layers_) {
-        if (l.attn_norm_w) cudaFree(l.attn_norm_w);
-        if (l.ffn_norm_w) cudaFree(l.ffn_norm_w);
-        if (l.q_norm_w) cudaFree(l.q_norm_w);
-        if (l.k_norm_w) cudaFree(l.k_norm_w);
-        if (l.bf16_q) cudaFree(l.bf16_q);
-        if (l.bf16_k) cudaFree(l.bf16_k);
-        if (l.bf16_v) cudaFree(l.bf16_v);
-        if (l.bf16_o) cudaFree(l.bf16_o);
-        if (l.bf16_gate) cudaFree(l.bf16_gate);
-        if (l.bf16_up) cudaFree(l.bf16_up);
-        if (l.bf16_down) cudaFree(l.bf16_down);
-        if (l.k_cache) cudaFree(l.k_cache);
-        if (l.v_cache) cudaFree(l.v_cache);
+        if (l.host_slab) cudaFreeHost(l.host_slab);
+        if (l.attn_norm_w) ctx_->vram_free(l.attn_norm_w);
+        if (l.ffn_norm_w) ctx_->vram_free(l.ffn_norm_w);
+        if (l.q_norm_w) ctx_->vram_free(l.q_norm_w);
+        if (l.k_norm_w) ctx_->vram_free(l.k_norm_w);
+        if (l.bf16_q) ctx_->vram_free(l.bf16_q);
+        if (l.bf16_k) ctx_->vram_free(l.bf16_k);
+        if (l.bf16_v) ctx_->vram_free(l.bf16_v);
+        if (l.bf16_o) ctx_->vram_free(l.bf16_o);
+        if (l.bf16_gate) ctx_->vram_free(l.bf16_gate);
+        if (l.bf16_up) ctx_->vram_free(l.bf16_up);
+        if (l.bf16_down) ctx_->vram_free(l.bf16_down);
+        if (l.k_cache) ctx_->vram_free(l.k_cache);
+        if (l.v_cache) ctx_->vram_free(l.v_cache);
         free_fitq_matrix(l.w_q);
         free_fitq_matrix(l.w_k);
         free_fitq_matrix(l.w_v);
@@ -170,6 +176,9 @@ void ModelRunner::unload() {
         free_fitq_matrix(l.w_down);
     }
     layers_.clear();
+    slab_layout_ = {};
+    resident_layers_ = 0;
+    streamed_layers_ = 0;
     bf16_weights_mode_ = false;
     loaded_ = false;
 }
@@ -316,7 +325,8 @@ Status ModelRunner::load_qwen_safetensors(const std::string& safetensors_path, c
         std::vector<uint8_t> buf;
         Status rs = sf.read_tensor(*r, buf);
         if (!ok(rs)) return rs;
-        if (cudaMalloc(dst_dev, buf.size()) != cudaSuccess) return Status::OutOfMemory;
+        rs = ctx_->vram_alloc(dst_dev, buf.size());
+        if (!ok(rs)) return rs;
         if (cudaMemcpy(*dst_dev, buf.data(), buf.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
             return Status::DeviceError;
         }
@@ -330,41 +340,123 @@ Status ModelRunner::load_qwen_safetensors(const std::string& safetensors_path, c
     if (sf.find_tensor("lm_head.weight") != nullptr) {
         if (!ok(upload_bf16("lm_head.weight", &lm_head_bf16_dev_))) return Status::DeviceError;
     } else {
-        lm_head_bf16_dev_ = emb_bf16_dev_;  // tied embeddings (Qwen3-0.6B)
+        lm_head_bf16_dev_ = emb_bf16_dev_;  // tied embeddings (Qwen3)
     }
+
+    // Compute contiguous layer slab layout for pinned-RAM -> 2-slot VRAM streaming
+    auto align256 = [](size_t x) { return (x + 255u) & ~size_t(255u); };
+    auto rec_bytes = [&](const std::string& name) -> size_t {
+        const SafetensorRecord* r = sf.find_tensor(name);
+        return r ? static_cast<size_t>(r->nbytes) : 0;
+    };
+    slab_layout_ = {};
+    size_t off = 0;
+    auto add_field = [&](size_t sz, size_t& f_off, size_t& f_sz) {
+        f_off = off;
+        f_sz = sz;
+        off = align256(off + sz);
+    };
+    add_field(rec_bytes("model.layers.0.input_layernorm.weight"), slab_layout_.off_attn_norm, slab_layout_.sz_attn_norm);
+    add_field(rec_bytes("model.layers.0.post_attention_layernorm.weight"), slab_layout_.off_ffn_norm, slab_layout_.sz_ffn_norm);
+    add_field(rec_bytes("model.layers.0.self_attn.q_norm.weight"), slab_layout_.off_q_norm, slab_layout_.sz_q_norm);
+    add_field(rec_bytes("model.layers.0.self_attn.k_norm.weight"), slab_layout_.off_k_norm, slab_layout_.sz_k_norm);
+    add_field(rec_bytes("model.layers.0.self_attn.q_proj.weight"), slab_layout_.off_q, slab_layout_.sz_q);
+    add_field(rec_bytes("model.layers.0.self_attn.k_proj.weight"), slab_layout_.off_k, slab_layout_.sz_k);
+    add_field(rec_bytes("model.layers.0.self_attn.v_proj.weight"), slab_layout_.off_v, slab_layout_.sz_v);
+    add_field(rec_bytes("model.layers.0.self_attn.o_proj.weight"), slab_layout_.off_o, slab_layout_.sz_o);
+    add_field(rec_bytes("model.layers.0.mlp.gate_proj.weight"), slab_layout_.off_gate, slab_layout_.sz_gate);
+    add_field(rec_bytes("model.layers.0.mlp.up_proj.weight"), slab_layout_.off_up, slab_layout_.sz_up);
+    add_field(rec_bytes("model.layers.0.mlp.down_proj.weight"), slab_layout_.off_down, slab_layout_.sz_down);
+    slab_layout_.total_bytes = off;
 
     const int64_t kv_dim = static_cast<int64_t>(cfg_.num_kv_heads) * cfg_.head_dim;
     const size_t kv_bytes = static_cast<size_t>(cfg_.max_seq_len) * static_cast<size_t>(kv_dim) * 2;
     layers_.resize(static_cast<size_t>(num_layers));
 
+    // Pre-allocate KV caches for all layers first (small & persistent)
     for (int i = 0; i < num_layers; ++i) {
         auto& l = layers_[static_cast<size_t>(i)];
-        std::string pfx = "model.layers." + std::to_string(i) + ".";
-        if (!ok(upload_bf16(pfx + "input_layernorm.weight", &l.attn_norm_w)) ||
-            !ok(upload_bf16(pfx + "post_attention_layernorm.weight", &l.ffn_norm_w)) ||
-            !ok(upload_bf16(pfx + "self_attn.q_proj.weight", &l.bf16_q)) ||
-            !ok(upload_bf16(pfx + "self_attn.k_proj.weight", &l.bf16_k)) ||
-            !ok(upload_bf16(pfx + "self_attn.v_proj.weight", &l.bf16_v)) ||
-            !ok(upload_bf16(pfx + "self_attn.o_proj.weight", &l.bf16_o)) ||
-            !ok(upload_bf16(pfx + "mlp.gate_proj.weight", &l.bf16_gate)) ||
-            !ok(upload_bf16(pfx + "mlp.up_proj.weight", &l.bf16_up)) ||
-            !ok(upload_bf16(pfx + "mlp.down_proj.weight", &l.bf16_down))) {
-            return Status::DeviceError;
-        }
-        if (sf.find_tensor(pfx + "self_attn.q_norm.weight")) {
-            upload_bf16(pfx + "self_attn.q_norm.weight", &l.q_norm_w);
-        }
-        if (sf.find_tensor(pfx + "self_attn.k_norm.weight")) {
-            upload_bf16(pfx + "self_attn.k_norm.weight", &l.k_norm_w);
-        }
-        if (cudaMalloc(&l.k_cache, kv_bytes) != cudaSuccess ||
-            cudaMalloc(&l.v_cache, kv_bytes) != cudaSuccess) {
+        if (!ok(ctx_->vram_alloc(&l.k_cache, kv_bytes)) ||
+            !ok(ctx_->vram_alloc(&l.v_cache, kv_bytes))) {
             return Status::OutOfMemory;
         }
         cudaMemset(l.k_cache, 0, kv_bytes);
         cudaMemset(l.v_cache, 0, kv_bytes);
     }
 
+    // Decide how many layers fit permanently in VRAM vs stream from pinned host RAM
+    int32_t max_resident = num_layers;
+    if (ctx_->vram_budget_bytes() > 0) {
+        const uint64_t used = ctx_->vram_allocated_bytes();
+        const uint64_t budget = ctx_->vram_budget_bytes();
+        const uint64_t all_layers_bytes = static_cast<uint64_t>(num_layers) * slab_layout_.total_bytes;
+        if (used + all_layers_bytes > budget) {
+            // Reserve 2 VRAM slab slots for double-buffered async streaming + 64 MiB safety headroom
+            const uint64_t slab_reserve = 2ULL * slab_layout_.total_bytes + 64ULL * 1024ULL * 1024ULL;
+            if (used + slab_reserve > budget) return Status::OutOfMemory;
+            max_resident = static_cast<int32_t>((budget - used - slab_reserve) / slab_layout_.total_bytes);
+        }
+    }
+
+    if (max_resident < num_layers) {
+        for (int s = 0; s < 2; ++s) {
+            if (!ok(ctx_->vram_alloc(&layer_slab_dev_[s], slab_layout_.total_bytes))) return Status::OutOfMemory;
+            slab_ready_ev_[s] = ctx_->create_event();
+            slab_done_ev_[s] = ctx_->create_event();
+        }
+    }
+
+    resident_layers_ = 0;
+    streamed_layers_ = 0;
+    for (int i = 0; i < num_layers; ++i) {
+        auto& l = layers_[static_cast<size_t>(i)];
+        std::string pfx = "model.layers." + std::to_string(i) + ".";
+        if (i < max_resident) {
+            l.streamed = false;
+            if (!ok(upload_bf16(pfx + "input_layernorm.weight", &l.attn_norm_w)) ||
+                !ok(upload_bf16(pfx + "post_attention_layernorm.weight", &l.ffn_norm_w)) ||
+                !ok(upload_bf16(pfx + "self_attn.q_proj.weight", &l.bf16_q)) ||
+                !ok(upload_bf16(pfx + "self_attn.k_proj.weight", &l.bf16_k)) ||
+                !ok(upload_bf16(pfx + "self_attn.v_proj.weight", &l.bf16_v)) ||
+                !ok(upload_bf16(pfx + "self_attn.o_proj.weight", &l.bf16_o)) ||
+                !ok(upload_bf16(pfx + "mlp.gate_proj.weight", &l.bf16_gate)) ||
+                !ok(upload_bf16(pfx + "mlp.up_proj.weight", &l.bf16_up)) ||
+                !ok(upload_bf16(pfx + "mlp.down_proj.weight", &l.bf16_down))) {
+                return Status::DeviceError;
+            }
+            if (sf.find_tensor(pfx + "self_attn.q_norm.weight")) upload_bf16(pfx + "self_attn.q_norm.weight", &l.q_norm_w);
+            if (sf.find_tensor(pfx + "self_attn.k_norm.weight")) upload_bf16(pfx + "self_attn.k_norm.weight", &l.k_norm_w);
+            ++resident_layers_;
+        } else {
+            l.streamed = true;
+            if (cudaHostAlloc(&l.host_slab, slab_layout_.total_bytes, cudaHostAllocDefault) != cudaSuccess) {
+                return Status::OutOfMemory;
+            }
+            auto* base = static_cast<uint8_t*>(l.host_slab);
+            auto read_into_slab = [&](const std::string& name, size_t f_off, size_t f_sz) -> Status {
+                if (f_sz == 0) return Status::Ok;
+                const SafetensorRecord* r = sf.find_tensor(name);
+                if (!r) return Status::NotFound;
+                return sf.read_tensor_into(*r, base + f_off, f_sz);
+            };
+            if (!ok(read_into_slab(pfx + "input_layernorm.weight", slab_layout_.off_attn_norm, slab_layout_.sz_attn_norm)) ||
+                !ok(read_into_slab(pfx + "post_attention_layernorm.weight", slab_layout_.off_ffn_norm, slab_layout_.sz_ffn_norm)) ||
+                !ok(read_into_slab(pfx + "self_attn.q_norm.weight", slab_layout_.off_q_norm, slab_layout_.sz_q_norm)) ||
+                !ok(read_into_slab(pfx + "self_attn.k_norm.weight", slab_layout_.off_k_norm, slab_layout_.sz_k_norm)) ||
+                !ok(read_into_slab(pfx + "self_attn.q_proj.weight", slab_layout_.off_q, slab_layout_.sz_q)) ||
+                !ok(read_into_slab(pfx + "self_attn.k_proj.weight", slab_layout_.off_k, slab_layout_.sz_k)) ||
+                !ok(read_into_slab(pfx + "self_attn.v_proj.weight", slab_layout_.off_v, slab_layout_.sz_v)) ||
+                !ok(read_into_slab(pfx + "self_attn.o_proj.weight", slab_layout_.off_o, slab_layout_.sz_o)) ||
+                !ok(read_into_slab(pfx + "mlp.gate_proj.weight", slab_layout_.off_gate, slab_layout_.sz_gate)) ||
+                !ok(read_into_slab(pfx + "mlp.up_proj.weight", slab_layout_.off_up, slab_layout_.sz_up)) ||
+                !ok(read_into_slab(pfx + "mlp.down_proj.weight", slab_layout_.off_down, slab_layout_.sz_down))) {
+                return Status::IoError;
+            }
+            ++streamed_layers_;
+        }
+    }
+
+    if (streamed_layers_ > 0) cfg_.mode = "safetensors-bf16-streamed";
     bf16_weights_mode_ = true;
     loaded_ = true;
     return Status::Ok;
@@ -406,13 +498,13 @@ Status ModelRunner::probe_safetensors_gpu(const std::string& safetensors_path, S
     if (!h_pinned) return Status::OutOfMemory;
 
     void* d_w = nullptr;
-    if (cudaMalloc(&d_w, static_cast<size_t>(best->nbytes)) != cudaSuccess) return Status::OutOfMemory;
+    if (!ok(ctx_->vram_alloc(&d_w, static_cast<size_t>(best->nbytes)))) return Status::OutOfMemory;
 
     auto t_io0 = std::chrono::steady_clock::now();
     st = sf.read_tensor_into(*best, h_pinned, static_cast<size_t>(best->nbytes));
-    if (!ok(st)) { cudaFree(d_w); return st; }
+    if (!ok(st)) { ctx_->vram_free(d_w); return st; }
     st = ctx_->memcpy_h2d_async(d_w, h_pinned, static_cast<size_t>(best->nbytes), ctx_->streams().h2d_stream);
-    if (!ok(st)) { cudaFree(d_w); return st; }
+    if (!ok(st)) { ctx_->vram_free(d_w); return st; }
     ctx_->sync_stream(ctx_->streams().h2d_stream);
     auto t_io1 = std::chrono::steady_clock::now();
 
@@ -429,8 +521,9 @@ Status ModelRunner::probe_safetensors_gpu(const std::string& safetensors_path, S
         if (sc_rec && sc_rec->dtype == DType::F32 && sc_rec->nbytes >= static_cast<uint64_t>(out.N) * 4) {
             std::vector<uint8_t> sc_buf;
             if (ok(sf.read_tensor(*sc_rec, sc_buf))) {
-                cudaMalloc(&d_scale, sc_buf.size());
-                cudaMemcpy(d_scale, sc_buf.data(), sc_buf.size(), cudaMemcpyHostToDevice);
+                if (ok(ctx_->vram_alloc(reinterpret_cast<void**>(&d_scale), sc_buf.size()))) {
+                    cudaMemcpy(d_scale, sc_buf.data(), sc_buf.size(), cudaMemcpyHostToDevice);
+                }
             }
         }
     }
@@ -439,8 +532,13 @@ Status ModelRunner::probe_safetensors_gpu(const std::string& safetensors_path, S
     const int64_t M = 16;
     std::vector<uint16_t> h_a(static_cast<size_t>(M * out.K), f32_to_bf16(0.125f));
     void *d_a = nullptr, *d_y = nullptr;
-    cudaMalloc(&d_a, h_a.size() * 2);
-    cudaMalloc(&d_y, static_cast<size_t>(M * out.N) * 2);
+    if (!ok(ctx_->vram_alloc(&d_a, h_a.size() * 2)) ||
+        !ok(ctx_->vram_alloc(&d_y, static_cast<size_t>(M * out.N) * 2))) {
+        if (d_a) ctx_->vram_free(d_a);
+        if (d_scale) ctx_->vram_free(d_scale);
+        ctx_->vram_free(d_w);
+        return Status::OutOfMemory;
+    }
     cudaMemcpy(d_a, h_a.data(), h_a.size() * 2, cudaMemcpyHostToDevice);
 
     auto stream = ctx_->streams().compute_stream;
@@ -483,10 +581,10 @@ Status ModelRunner::probe_safetensors_gpu(const std::string& safetensors_path, S
 
     cudaEventDestroy(e0);
     cudaEventDestroy(e1);
-    cudaFree(d_a);
-    cudaFree(d_y);
-    if (d_scale) cudaFree(d_scale);
-    cudaFree(d_w);
+    ctx_->vram_free(d_a);
+    ctx_->vram_free(d_y);
+    if (d_scale) ctx_->vram_free(d_scale);
+    ctx_->vram_free(d_w);
     return out.finite_ok ? Status::Ok : Status::DeviceError;
 }
 
@@ -516,25 +614,67 @@ Status ModelRunner::forward_tokens(const std::vector<int32_t>& token_ids, int32_
     const int64_t kv_len = start_pos + M;
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg_.head_dim));
 
-    // 2. Transformer layers
-    for (auto& l : layers_) {
-        st = launch_rmsnorm_bf16(d_x_, l.attn_norm_w, d_norm_, M, h, cfg_.rms_norm_eps, 0.0f, 1.0f, stream);
+    // 2. Transformer layers (supports hybrid resident + double-buffered async PCIe layer streaming)
+    auto h2d_stream = ctx_->streams().h2d_stream;
+    int first_streamed = -1;
+    for (int i = 0; i < static_cast<int>(layers_.size()); ++i) {
+        if (layers_[static_cast<size_t>(i)].streamed) { first_streamed = i; break; }
+    }
+    if (first_streamed >= 0) {
+        ctx_->memcpy_h2d_async(layer_slab_dev_[0], layers_[static_cast<size_t>(first_streamed)].host_slab,
+                               slab_layout_.total_bytes, h2d_stream);
+        ctx_->record_event(slab_ready_ev_[0], h2d_stream);
+    }
+
+    for (int li = 0; li < static_cast<int>(layers_.size()); ++li) {
+        auto& l = layers_[static_cast<size_t>(li)];
+        int slot = -1;
+        void *w_attn_norm = l.attn_norm_w, *w_ffn_norm = l.ffn_norm_w;
+        void *w_q_norm = l.q_norm_w, *w_k_norm = l.k_norm_w;
+        void *w_q = l.bf16_q, *w_k = l.bf16_k, *w_v = l.bf16_v, *w_o = l.bf16_o;
+        void *w_gate = l.bf16_gate, *w_up = l.bf16_up, *w_down = l.bf16_down;
+
+        if (l.streamed) {
+            slot = (li - first_streamed) & 1;
+            // Prefetch next streamed layer into the alternate VRAM slab slot while computing this layer
+            if (li + 1 < static_cast<int>(layers_.size()) && layers_[static_cast<size_t>(li + 1)].streamed) {
+                int next_slot = slot ^ 1;
+                if (li > first_streamed) ctx_->wait_event(h2d_stream, slab_done_ev_[next_slot]);
+                ctx_->memcpy_h2d_async(layer_slab_dev_[next_slot], layers_[static_cast<size_t>(li + 1)].host_slab,
+                                       slab_layout_.total_bytes, h2d_stream);
+                ctx_->record_event(slab_ready_ev_[next_slot], h2d_stream);
+            }
+            ctx_->wait_event(stream, slab_ready_ev_[slot]);
+            auto* sb = static_cast<uint8_t*>(layer_slab_dev_[slot]);
+            w_attn_norm = sb + slab_layout_.off_attn_norm;
+            w_ffn_norm  = sb + slab_layout_.off_ffn_norm;
+            w_q_norm    = slab_layout_.sz_q_norm ? (sb + slab_layout_.off_q_norm) : nullptr;
+            w_k_norm    = slab_layout_.sz_k_norm ? (sb + slab_layout_.off_k_norm) : nullptr;
+            w_q         = sb + slab_layout_.off_q;
+            w_k         = sb + slab_layout_.off_k;
+            w_v         = sb + slab_layout_.off_v;
+            w_o         = sb + slab_layout_.off_o;
+            w_gate      = sb + slab_layout_.off_gate;
+            w_up        = sb + slab_layout_.off_up;
+            w_down      = sb + slab_layout_.off_down;
+        }
+
+        st = launch_rmsnorm_bf16(d_x_, w_attn_norm, d_norm_, M, h, cfg_.rms_norm_eps, 0.0f, 1.0f, stream);
         if (!ok(st)) return st;
 
         if (bf16_weights_mode_) {
-            st = launch_gemm_nt_bf16(d_norm_, l.bf16_q, d_q_, M, q_dim, h, stream);
+            st = launch_gemm_nt_bf16(d_norm_, w_q, d_q_, M, q_dim, h, stream);
             if (!ok(st)) return st;
-            st = launch_gemm_nt_bf16(d_norm_, l.bf16_k, d_k_, M, kv_dim, h, stream);
+            st = launch_gemm_nt_bf16(d_norm_, w_k, d_k_, M, kv_dim, h, stream);
             if (!ok(st)) return st;
-            st = launch_gemm_nt_bf16(d_norm_, l.bf16_v, d_v_, M, kv_dim, h, stream);
+            st = launch_gemm_nt_bf16(d_norm_, w_v, d_v_, M, kv_dim, h, stream);
             if (!ok(st)) return st;
-            // Qwen3 per-head QK RMSNorm
-            if (l.q_norm_w) {
-                st = launch_rmsnorm_bf16(d_q_, l.q_norm_w, d_q_, M * cfg_.num_heads, cfg_.head_dim, cfg_.rms_norm_eps, 0.0f, 1.0f, stream);
+            if (w_q_norm) {
+                st = launch_rmsnorm_bf16(d_q_, w_q_norm, d_q_, M * cfg_.num_heads, cfg_.head_dim, cfg_.rms_norm_eps, 0.0f, 1.0f, stream);
                 if (!ok(st)) return st;
             }
-            if (l.k_norm_w) {
-                st = launch_rmsnorm_bf16(d_k_, l.k_norm_w, d_k_, M * cfg_.num_kv_heads, cfg_.head_dim, cfg_.rms_norm_eps, 0.0f, 1.0f, stream);
+            if (w_k_norm) {
+                st = launch_rmsnorm_bf16(d_k_, w_k_norm, d_k_, M * cfg_.num_kv_heads, cfg_.head_dim, cfg_.rms_norm_eps, 0.0f, 1.0f, stream);
                 if (!ok(st)) return st;
             }
         } else {
@@ -568,7 +708,7 @@ Status ModelRunner::forward_tokens(const std::vector<int32_t>& token_ids, int32_
         if (!ok(st)) return st;
 
         if (bf16_weights_mode_) {
-            st = launch_gemm_nt_bf16(d_attn_out_, l.bf16_o, d_proj_, M, h, q_dim, stream);
+            st = launch_gemm_nt_bf16(d_attn_out_, w_o, d_proj_, M, h, q_dim, stream);
         } else {
             st = launch_fitq_linear_bf16(l.w_o.code, d_attn_out_, l.w_o.streams_dev, l.w_o.s_row_dev,
                                          l.w_o.sign_in_dev, l.w_o.sign_out_dev, d_proj_,
@@ -578,18 +718,18 @@ Status ModelRunner::forward_tokens(const std::vector<int32_t>& token_ids, int32_
         st = launch_add_bf16(d_x_, d_proj_, d_x_, M * h, stream);
         if (!ok(st)) return st;
 
-        st = launch_rmsnorm_bf16(d_x_, l.ffn_norm_w, d_norm_, M, h, cfg_.rms_norm_eps, 0.0f, 1.0f, stream);
+        st = launch_rmsnorm_bf16(d_x_, w_ffn_norm, d_norm_, M, h, cfg_.rms_norm_eps, 0.0f, 1.0f, stream);
         if (!ok(st)) return st;
 
         if (bf16_weights_mode_) {
             auto* d_up_half = static_cast<uint16_t*>(d_gate_up_) + static_cast<size_t>(M * inter);
-            st = launch_gemm_nt_bf16(d_norm_, l.bf16_gate, d_gate_up_, M, inter, h, stream);
+            st = launch_gemm_nt_bf16(d_norm_, w_gate, d_gate_up_, M, inter, h, stream);
             if (!ok(st)) return st;
-            st = launch_gemm_nt_bf16(d_norm_, l.bf16_up, d_up_half, M, inter, h, stream);
+            st = launch_gemm_nt_bf16(d_norm_, w_up, d_up_half, M, inter, h, stream);
             if (!ok(st)) return st;
             st = launch_silu_mul_split_bf16(d_gate_up_, d_up_half, d_swiglu_, M * inter, stream);
             if (!ok(st)) return st;
-            st = launch_gemm_nt_bf16(d_swiglu_, l.bf16_down, d_proj_, M, h, inter, stream);
+            st = launch_gemm_nt_bf16(d_swiglu_, w_down, d_proj_, M, h, inter, stream);
             if (!ok(st)) return st;
         } else {
             st = launch_fitq_linear_bf16(l.w_gate_up.code, d_norm_, l.w_gate_up.streams_dev, l.w_gate_up.s_row_dev,
@@ -605,6 +745,8 @@ Status ModelRunner::forward_tokens(const std::vector<int32_t>& token_ids, int32_
         }
         st = launch_add_bf16(d_x_, d_proj_, d_x_, M * h, stream);
         if (!ok(st)) return st;
+
+        if (slot >= 0) ctx_->record_event(slab_done_ev_[slot], stream);
     }
 
     // 3. Final RMSNorm on last token only -> LM Head -> GPU Argmax Sampler
@@ -814,6 +956,11 @@ TelemetrySnapshot ModelRunner::telemetry() const {
         snap.vram_used_bytes = 0;
     }
 
+    snap.vram_budget_bytes = ctx_->vram_budget_bytes();
+    snap.vram_tracked_bytes = ctx_->vram_allocated_bytes();
+    snap.vram_peak_bytes = ctx_->vram_peak_bytes();
+    snap.resident_layers = resident_layers_;
+    snap.streamed_layers = streamed_layers_;
     snap.model = cfg_;
     snap.tokenizer_mode = tokenizer_.mode();
     snap.model_loaded = loaded_;

@@ -74,6 +74,11 @@ struct TelemetrySnapshot {
     int32_t sm_minor = 0;
     uint64_t vram_total_bytes = 0;
     uint64_t vram_used_bytes = 0;
+    uint64_t vram_budget_bytes = 0;
+    uint64_t vram_tracked_bytes = 0;
+    uint64_t vram_peak_bytes = 0;
+    int32_t  resident_layers = 0;
+    int32_t  streamed_layers = 0;
     int32_t p2p_available = 0;
 
     ModelConfig model;
@@ -103,14 +108,31 @@ struct FitqMatrixGpu {
     bool owns_sign_in = true;
 };
 
+struct LayerSlabLayout {
+    size_t total_bytes = 0;
+    size_t off_attn_norm = 0, sz_attn_norm = 0;
+    size_t off_ffn_norm = 0,  sz_ffn_norm = 0;
+    size_t off_q_norm = 0,    sz_q_norm = 0;
+    size_t off_k_norm = 0,    sz_k_norm = 0;
+    size_t off_q = 0,         sz_q = 0;
+    size_t off_k = 0,         sz_k = 0;
+    size_t off_v = 0,         sz_v = 0;
+    size_t off_o = 0,         sz_o = 0;
+    size_t off_gate = 0,      sz_gate = 0;
+    size_t off_up = 0,        sz_up = 0;
+    size_t off_down = 0,      sz_down = 0;
+};
+
 struct LayerGpu {
+    bool streamed = false;
+    void* host_slab = nullptr;    // pinned host RAM slab when streamed == true
     void* attn_norm_w = nullptr;  // BF16 [hidden]
     void* ffn_norm_w = nullptr;   // BF16 [hidden]
     void* q_norm_w = nullptr;     // optional BF16 [head_dim] (Qwen3)
     void* k_norm_w = nullptr;     // optional BF16 [head_dim] (Qwen3)
     FitqMatrixGpu w_q, w_k, w_v, w_o;
     FitqMatrixGpu w_gate_up, w_down;
-    // Direct BF16 weights (for Safetensors BF16 LLM checkpoints like Qwen3-0.6B)
+    // Direct BF16 weights (for Safetensors BF16 LLM checkpoints like Qwen3-0.6B / Qwen3-4B)
     void* bf16_q = nullptr;
     void* bf16_k = nullptr;
     void* bf16_v = nullptr;
@@ -171,6 +193,12 @@ private:
     FitqMatrixGpu lm_head_{};
     void*     lm_head_bf16_dev_ = nullptr;
     std::vector<LayerGpu> layers_;
+    LayerSlabLayout slab_layout_{};
+    void*     layer_slab_dev_[2] = {nullptr, nullptr};
+    void*     slab_ready_ev_[2] = {nullptr, nullptr};
+    void*     slab_done_ev_[2] = {nullptr, nullptr};
+    int32_t   resident_layers_ = 0;
+    int32_t   streamed_layers_ = 0;
 
     // Reusable activation buffers on GPU
     int32_t* d_tokens_ = nullptr;

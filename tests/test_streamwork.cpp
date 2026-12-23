@@ -429,6 +429,73 @@ int main() {
                       << " TFLOPS | L2=" << pr.output_l2 << "\n";
         }
     }
+
+    // 6. Hard 8 GiB VRAM Limit Test Suite (6144 MiB tracked cap -> hardware cudaMemGetInfo <= 8192 MiB)
+    //    Includes larger 8.38 GB LLM (Qwen3-4B BF16, 36 layers) via hybrid VRAM + double-buffered PCIe streaming
+    //    and all 4 multi-modal models under the same hard VRAM cap.
+    {
+        const std::string mdir = SW_COMFYUI_MODELS_DIR;
+        const uint64_t hard_cap_bytes = 6144ULL * 1024ULL * 1024ULL;  // 6.0 GiB tracked cap -> total GPU VRAM <= 8 GiB
+        ctx.set_vram_budget(hard_cap_bytes);
+
+        std::cout << "\n=== 8 GiB VRAM-Limited Test Suite (Tracked Cap = 6144 MiB, Hardware Limit <= 8192 MiB) ===\n";
+
+        // 6a. Larger Real LLM: Qwen3-4B BF16 (36 layers, 8.38 GB on disk > 8 GiB VRAM!)
+        {
+            ModelRunner runner(&ctx);
+            assert(ok(runner.load_qwen_safetensors(mdir + "/text_encoders/qwen_4b_ace15.safetensors")));
+            TelemetrySnapshot snap = runner.telemetry();
+            assert(snap.streamed_layers > 0);
+            assert(snap.resident_layers > 0);
+            assert(snap.resident_layers + snap.streamed_layers == 36);
+            assert(ctx.vram_peak_bytes() <= hard_cap_bytes);
+
+            GenerateResult llm4b_res;
+            assert(ok(runner.generate("Streamwork 8GB VRAM limit hybrid PCIe streaming test", 16, llm4b_res)));
+            assert(llm4b_res.output_tokens.size() == 16);
+            assert(ctx.vram_peak_bytes() <= hard_cap_bytes);
+
+            size_t free_b = 0, total_b = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+            double actual_used_mib = static_cast<double>(total_b - free_b) / (1024.0 * 1024.0);
+            double peak_tracked_mib = static_cast<double>(ctx.vram_peak_bytes()) / (1024.0 * 1024.0);
+            assert(actual_used_mib <= 8192.0);
+
+            std::cout << std::fixed << std::setprecision(2)
+                      << "[PASS][8GB-CAP] Real LLM Qwen3-4B BF16 (36L, 8.38 GB) E2E GPU inference:\n"
+                      << "  Layers       : " << snap.resident_layers << " VRAM resident + "
+                      << snap.streamed_layers << " PCIe double-buffered streamed\n"
+                      << "  VRAM Tracked : " << peak_tracked_mib << " MiB / 6144.00 MiB cap"
+                      << " | Hardware cudaMemGetInfo used=" << actual_used_mib << " MiB (<= 8192 MiB)\n"
+                      << "  Performance  : TTFT=" << llm4b_res.ttft_ms << " ms, Prefill="
+                      << llm4b_res.prefill_tok_s << " tok/s, Decode=" << llm4b_res.decode_tok_s << " tok/s\n";
+            runner.unload();
+        }
+
+        // 6b. Multi-modal models under the same 8 GiB VRAM cap
+        {
+            ModelRunner runner(&ctx);
+            struct Target { const char* label; std::string rel; };
+            const Target targets[] = {
+                {"Music (ACE-Step 1.5 XL BF16)", "/diffusion_models/acestep_v1.5_xl_turbo_bf16.safetensors"},
+                {"Image (Qwen-Image 2.1 INT8)",  "/diffusion_models/qwen_image_2.1_int8_convrot.safetensors"},
+                {"Video (LTX-2.5 22B INT8)",     "/diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors"},
+                {"Video (MiniMax H3 Ref2VA)",    "/diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors"},
+            };
+            for (const auto& t : targets) {
+                SafetensorsProbeResult pr{};
+                assert(ok(runner.probe_safetensors_gpu(mdir + t.rel, pr)));
+                assert(pr.finite_ok);
+                assert(ctx.vram_peak_bytes() <= hard_cap_bytes);
+                std::cout << std::fixed << std::setprecision(2)
+                          << "[PASS][8GB-CAP] " << t.label << " | "
+                          << pr.tested_dtype << " [" << pr.N << "x" << pr.K << "] | "
+                          << "GEMM=" << pr.gpu_gemm_tflops << " TFLOPS | L2=" << pr.output_l2
+                          << " | PeakTracked=" << (ctx.vram_peak_bytes() / (1024.0 * 1024.0)) << " MiB\n";
+            }
+        }
+        ctx.set_vram_budget(0);
+    }
 #endif
 
     release_kernel_caches();

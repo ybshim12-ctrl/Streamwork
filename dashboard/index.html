@@ -100,14 +100,15 @@
       <div id="gpu-name" style="font-weight:700; font-size:15px;">—</div>
       <div class="bar-bg"><div id="vram-bar" class="bar-fill"></div></div>
       <div class="kv"><span>VRAM Used</span><span id="vram-text">—</span></div>
+      <div class="kv"><span>VRAM Budget / Peak</span><span id="vram-budget">—</span></div>
       <div class="kv"><span>Compute Cap / P2P</span><span id="sm-text">—</span></div>
     </div>
 
     <div class="card">
-      <h2>Loaded FITQ Model</h2>
+      <h2>Loaded Model</h2>
       <div id="model-name" style="font-weight:700; font-size:15px;">—</div>
-      <div class="kv"><span>FITQ Code</span><span id="fitq-code">—</span></div>
-      <div class="kv"><span>Layers / Hidden</span><span id="model-dims">—</span></div>
+      <div class="kv"><span>FITQ / Dtype</span><span id="fitq-code">—</span></div>
+      <div class="kv"><span>Layers (VRAM / PCIe)</span><span id="model-dims">—</span></div>
       <div class="kv"><span>Tokenizer</span><span id="tok-mode">—</span></div>
     </div>
 
@@ -157,6 +158,7 @@
     <h2>Multi-Modal Safetensors Direct GPU Probe (Zero ComfyUI)</h2>
     <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:10px;">
       <button class="secondary" onclick="runProbe('/mnt/c/Users/USER/ComfyUI-Shared/models/text_encoders/qwen_0.6b_ace15.safetensors')">LLM: Qwen3-0.6B BF16</button>
+      <button class="secondary" onclick="runProbe('/mnt/c/Users/USER/ComfyUI-Shared/models/text_encoders/qwen_4b_ace15.safetensors')">LLM: Qwen3-4B BF16 (8.38 GB)</button>
       <button class="secondary" onclick="runProbe('/mnt/c/Users/USER/ComfyUI-Shared/models/diffusion_models/acestep_v1.5_xl_turbo_bf16.safetensors')">Music: ACE-Step 1.5 XL</button>
       <button class="secondary" onclick="runProbe('/mnt/c/Users/USER/ComfyUI-Shared/models/diffusion_models/qwen_image_2.1_int8_convrot.safetensors')">Image: Qwen-Image 2.1</button>
       <button class="secondary" onclick="runProbe('/mnt/c/Users/USER/ComfyUI-Shared/models/diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors')">Video: LTX-2.5 22B</button>
@@ -185,11 +187,16 @@ async function pollStatus() {
     const pct = d.gpu.vram_total_bytes > 0 ? (d.gpu.vram_used_bytes / d.gpu.vram_total_bytes * 100) : 0;
     document.getElementById('vram-bar').style.width = pct.toFixed(1) + '%';
     document.getElementById('vram-text').textContent = `${usedMiB} / ${totalMiB} MiB (${pct.toFixed(1)}%)`;
+    const peakMiB = ((d.gpu.vram_peak_bytes || 0) / (1024 * 1024)).toFixed(0);
+    const budMiB = d.gpu.vram_budget_bytes > 0 ? `${(d.gpu.vram_budget_bytes / (1024 * 1024)).toFixed(0)} MiB cap` : 'unlimited';
+    document.getElementById('vram-budget').textContent = `${budMiB} · peak ${peakMiB} MiB`;
     document.getElementById('sm-text').textContent = `SM ${d.gpu.sm_major}.${d.gpu.sm_minor} · P2P=${d.gpu.p2p}`;
 
     document.getElementById('model-name').textContent = d.model.name;
     document.getElementById('fitq-code').textContent = d.model.fitq_code;
-    document.getElementById('model-dims').textContent = `${d.model.num_layers}L · H=${d.model.hidden_size} · ${d.model.num_heads}/${d.model.num_kv_heads} heads`;
+    const resL = d.model.resident_layers ?? d.model.num_layers;
+    const strL = d.model.streamed_layers ?? 0;
+    document.getElementById('model-dims').textContent = `${resL} VRAM / ${strL} PCIe (H=${d.model.hidden_size})`;
     document.getElementById('tok-mode').textContent = d.tokenizer_mode;
 
     document.getElementById('dec-tps').textContent = d.stats.last_decode_tok_s.toFixed(1);

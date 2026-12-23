@@ -94,13 +94,16 @@ std::string build_status_json(const TelemetrySnapshot& t) {
     std::ostringstream os;
     os << std::fixed << std::setprecision(3)
        << "{"
-       << "\"engine\":\"Streamwork\",\"version\":\"0.2.0\","
+       << "\"engine\":\"Streamwork\",\"version\":\"0.4.0\","
        << "\"gpu\":{"
        << "\"name\":\"" << json_escape(t.gpu_name) << "\","
        << "\"sm_major\":" << t.sm_major << ","
        << "\"sm_minor\":" << t.sm_minor << ","
        << "\"vram_total_bytes\":" << t.vram_total_bytes << ","
        << "\"vram_used_bytes\":" << t.vram_used_bytes << ","
+       << "\"vram_budget_bytes\":" << t.vram_budget_bytes << ","
+       << "\"vram_tracked_bytes\":" << t.vram_tracked_bytes << ","
+       << "\"vram_peak_bytes\":" << t.vram_peak_bytes << ","
        << "\"p2p\":" << t.p2p_available
        << "},"
        << "\"model\":{"
@@ -109,6 +112,8 @@ std::string build_status_json(const TelemetrySnapshot& t) {
        << "\"mode\":\"" << json_escape(t.model.mode) << "\","
        << "\"fitq_code\":\"" << (sp ? sp->name : "unknown") << "\","
        << "\"num_layers\":" << t.model.num_layers << ","
+       << "\"resident_layers\":" << t.resident_layers << ","
+       << "\"streamed_layers\":" << t.streamed_layers << ","
        << "\"hidden_size\":" << t.model.hidden_size << ","
        << "\"num_heads\":" << t.model.num_heads << ","
        << "\"num_kv_heads\":" << t.model.num_kv_heads << ","
@@ -173,6 +178,7 @@ int main(int argc, char** argv) {
     std::string qwen_safetensors_path;
     std::string tokenizer_path;
     std::string probe_path;
+    uint64_t vram_limit_mb = 0;
     ModelConfig cfg;
     cfg.name = "streamwork-fitq-t4-demo";
     cfg.primary_code = FitqCodeType::T4;
@@ -194,6 +200,7 @@ int main(int argc, char** argv) {
         else if (arg == "--qwen-safetensors" && i + 1 < argc) qwen_safetensors_path = argv[++i];
         else if (arg == "--tokenizer" && i + 1 < argc) tokenizer_path = argv[++i];
         else if (arg == "--probe" && i + 1 < argc) probe_path = argv[++i];
+        else if (arg == "--vram-limit-mb" && i + 1 < argc) vram_limit_mb = std::stoull(argv[++i]);
         else if (arg == "--layers" && i + 1 < argc) cfg.num_layers = std::stoi(argv[++i]);
         else if (arg == "--hidden" && i + 1 < argc) cfg.hidden_size = std::stoi(argv[++i]);
         else if (arg == "--code" && i + 1 < argc) {
@@ -205,6 +212,10 @@ int main(int argc, char** argv) {
     if (!ok(ctx.initialize(0, 1, 1024ULL * 1024ULL * 1024ULL))) {
         std::cerr << "[Streamwork] Failed to initialize CUDA device.\n";
         return 1;
+    }
+    if (vram_limit_mb > 0) {
+        ctx.set_vram_budget(vram_limit_mb * 1024ULL * 1024ULL);
+        std::cout << "[Streamwork] Hard VRAM budget enforced: " << vram_limit_mb << " MiB\n";
     }
     init_kernel_caches();
 
@@ -246,7 +257,13 @@ int main(int argc, char** argv) {
             std::cerr << "[Streamwork] Generation failed.\n";
             return 1;
         }
-        std::cout << "=== Streamwork CLI (" << cfg.name << ") ===\n"
+        TelemetrySnapshot snap = runner.telemetry();
+        std::cout << "=== Streamwork CLI (" << snap.model.name << ") ===\n"
+                  << "Layers        : " << snap.resident_layers << " VRAM resident / "
+                  << snap.streamed_layers << " PCIe streamed\n"
+                  << "VRAM Peak     : " << std::fixed << std::setprecision(1)
+                  << (snap.vram_peak_bytes / (1024.0 * 1024.0)) << " MiB"
+                  << (snap.vram_budget_bytes > 0 ? (" / " + std::to_string(snap.vram_budget_bytes / (1024ULL * 1024ULL)) + " MiB budget") : "") << "\n"
                   << "Prompt tokens : " << res.prompt_tokens.size() << "\n"
                   << "Output tokens : " << res.output_tokens.size() << "\n"
                   << "TTFT          : " << std::fixed << std::setprecision(2) << res.ttft_ms << " ms\n"

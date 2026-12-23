@@ -1,0 +1,43 @@
+cmake_minimum_required(VERSION 3.21)
+project(Streamwork VERSION 0.1.0 LANGUAGES CXX CUDA)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CUDA_STANDARD 20)
+set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+set(SW_CUDA_ARCHS "120" CACHE STRING "Target CUDA SM architectures (e.g. 86;89;90;120)")
+find_package(CUDAToolkit REQUIRED)
+
+add_library(streamwork STATIC
+    src/runtime.cpp
+    src/fitq_format.cpp
+    src/cuda_kernels.cu
+)
+
+set_target_properties(streamwork PROPERTIES
+    CUDA_ARCHITECTURES "${SW_CUDA_ARCHS}"
+    CUDA_SEPARABLE_COMPILATION ON
+)
+
+target_include_directories(streamwork PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+
+target_link_libraries(streamwork PUBLIC
+    CUDA::cudart
+    CUDA::cublasLt
+)
+
+enable_testing()
+add_executable(test_streamwork tests/test_streamwork.cpp)
+target_link_libraries(test_streamwork PRIVATE streamwork)
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../fitq-spec/vectors/rows.fitq")
+    target_compile_definitions(test_streamwork PRIVATE
+        SW_FITQ_VECTORS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../fitq-spec/vectors"
+    )
+endif()
+
+add_test(NAME streamwork_gpu_tests COMMAND test_streamwork)

@@ -1,0 +1,20 @@
+Streamwork Third-Party Notices
+==============================
+
+1. FITQ (Fewest-Instruction Trellis Quantization)
+-------------------------------------------------
+Copyright 2026 Morrowmake
+https://github.com/Morrowmake/fitq
+
+This product includes or is derived from FITQ trellis codebooks,
+quantization methods, or encoder/decoder software developed by Morrowmake
+(https://github.com/Morrowmake/fitq).
+
+Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
+The FITQ binary format specification (FORMAT.md) and conformance vectors are
+licensed under Creative Commons Attribution 4.0 International (CC BY 4.0).
+
+2. NVIDIA CUDA Toolkit
+----------------------
+Uses NVIDIA CUDA Runtime (libcudart) and cuBLASLt (libcublasLt) subject to
+the NVIDIA CUDA Toolkit End User License Agreement (EULA).
